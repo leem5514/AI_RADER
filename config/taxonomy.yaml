@@ -1,0 +1,77 @@
+# 분야 = AI 스택의 "층" (고정). 주제 이름은 LLM 이 자유 태그로 붙임.
+# weight: 관련도 가중치 초기값. Day 2 피드백 루프가 이 값을 조정함.
+layers:
+  infra:
+    label: 인프라
+    desc: 칩·하드웨어, 학습/추론 서빙, 추론 최적화, GPU 클라우드, 비용 최적화
+    weight: 1.0
+  model:
+    label: 모델
+    desc: 파운데이션 모델 출시·업데이트, 오픈 가중치 모델, 학습 기법, 성능 지표
+    weight: 1.0
+  tooling:
+    label: 도구·프레임워크
+    desc: SDK, 에이전트 프레임워크, 오케스트레이션, 프로토콜(MCP 등), AI 코딩 도구, 개발자용 API
+    weight: 1.0
+  application:
+    label: 응용·제품
+    desc: AI를 써서 만든 서비스, 기존 제품에 붙은 AI 기능, 업무 자동화, 크리에이티브/미디어 도구
+    weight: 1.0
+  research:
+    label: 연구
+    desc: 새 기법, 논문, 평가 방법, 벤치마크
+    weight: 1.0
+  governance:
+    label: 거버넌스
+    desc: AI 안전·통제, 규제·정책, 라이선스, 저작권
+    weight: 1.0
+  other:
+    label: 기타
+    desc: 어디에도 맞지 않음. 일정 수 이상 쌓이면 새 분류 후보로 주간 리포트에 제안
+    weight: 1.0
+
+change_types:
+  deprecation: 기능·모델·API 지원 종료 또는 종료 예정 공지
+  pricing: 가격·요금제·한도 변경
+  security: 보안 취약점, 보안 패치, 사고
+  new_model: 새 모델 출시 (정식/프리뷰)
+  api_change: API·SDK 동작이나 스펙 변경, 새 API 기능
+  release: 소프트웨어·도구 버전 릴리스
+  research: 연구 결과, 논문, 벤치마크
+  policy: 정책·규제·약관 변경
+  opinion: 의견, 분석, 루머, 마케팅성 글
+  other: 그 외
+
+# 알림 기준 (Day 2 Discord 에서 사용)
+notify:
+  relevance_threshold: 4    # 중요도 × 층 가중치 ≥ 이 값이면 알림
+  importance_floor: 5       # 중요도가 이 값 이상이면 관련도와 무관하게 무조건 알림
+
+# T3 소스(keyword_filter: true, hn) 에서 LLM 호출 전 1차 필터
+ai_keywords:
+  - "\\bAI\\b"
+  - "\\bLLMs?\\b"
+  - "\\bGPT"
+  - "Claude"
+  - "Gemini"
+  - "Llama"
+  - "Mistral"
+  - "Qwen"
+  - "DeepSeek"
+  - "OpenAI"
+  - "Anthropic"
+  - "Hugging ?Face"
+  - "\\bagents?\\b"
+  - "\\bagentic\\b"
+  - "\\bMCP\\b"
+  - "transformer"
+  - "diffusion"
+  - "embedding"
+  - "inference"
+  - "fine-?tun"
+  - "\\bRAG\\b"
+  - "machine learning"
+  - "neural"
+  - "인공지능"
+  - "에이전트"
+  - "모델"

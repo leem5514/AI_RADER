@@ -1,0 +1,2 @@
+class CollectError(Exception):
+    pass

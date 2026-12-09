@@ -1,0 +1,61 @@
+# AI Change Radar — Windows(WSL2) + Docker Desktop 기준
+# Docker Desktop "Start when you sign in" + restart: unless-stopped
+#   → Windows 로그인 시 전체 자동 기동
+# 포트는 모두 127.0.0.1 에만 바인딩 (외부 노출 없음)
+
+services:
+  radar-api:
+    build: ./radar
+    container_name: radar-api
+    env_file: .env
+    environment:
+      TZ: Asia/Seoul
+      DATA_DIR: /data
+      CONFIG_DIR: /app/config
+    volumes:
+      - ./data:/data
+      - ./config:/app/config:ro
+      - ./secrets:/secrets:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    mem_limit: 2g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+  n8n:
+    # v1.1: latest 대신 검증한 버전으로 고정. .env 의 N8N_VERSION 에 GitHub 릴리스의 stable 버전을 적는다
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:?set N8N_VERSION in .env (check github.com/n8n-io/n8n/releases)}
+    container_name: radar-n8n
+    environment:
+      TZ: Asia/Seoul
+      GENERIC_TIMEZONE: Asia/Seoul
+      # localhost(http) 접속용. 외부에 공개하지 않는 전제.
+      N8N_SECURE_COOKIE: "false"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    ports:
+      - "127.0.0.1:5678:5678"
+    depends_on:
+      - radar-api
+    restart: unless-stopped
+
+  # Day 2: Discord 봇 (이모지 반응 동기화). radar/app/bot.py 작성 후 주석 해제
+  # radar-bot:
+  #   build: ./radar
+  #   container_name: radar-bot
+  #   command: ["python", "-m", "app.bot"]
+  #   env_file: .env
+  #   environment:
+  #     TZ: Asia/Seoul
+  #   volumes:
+  #     - ./data:/data
+  #     - ./config:/app/config:ro
+  #     - ./secrets:/secrets:ro
+  #   restart: unless-stopped
+
+volumes:
+  n8n_data:

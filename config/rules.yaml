@@ -1,0 +1,71 @@
+# 중요도 규칙 엔진
+# LLM 은 "사실"만 추출하고, 점수는 여기 규칙이 결정한다 (피드백의 영향을 받지 않음).
+#
+# 조건 문법
+#   field: value          → 같으면 참
+#   field: [a, b]         → 목록 중 하나면 참
+#   field_gte: n          → field >= n
+#   any: [ {..}, {..} ]   → 하나라도 참
+#   all: [ {..}, {..} ]   → 전부 참
+#
+# 사용 가능한 필드
+#   LLM 추출: change_type, breaking, price_direction, layer_primary
+#   코드 계산: official(tier == T1), tier, has_deadline, coverage(같은 사건을 다룬 출처 수), hn_points
+
+importance_rules:          # 점수 높은 규칙부터 검사, 처음 맞는 규칙 채택
+  - id: R5_official_critical
+    score: 5
+    desc: 공식 출처의 breaking 변경 / 마감일 있는 지원 종료 / 가격 인상 / 보안
+    when:
+      official: true
+      any:
+        - {breaking: true}
+        - {change_type: deprecation, has_deadline: true}
+        - {change_type: pricing, price_direction: up}
+        - {change_type: security}
+
+  - id: R4_official_major
+    score: 4
+    desc: 공식 출처의 신모델 / API 변경 / 가격 인하 / 마감일 없는 지원 종료
+    when:
+      official: true
+      any:
+        - {change_type: [new_model, api_change]}
+        - {change_type: pricing, price_direction: [down, none]}
+        - {change_type: deprecation}
+
+  - id: R3_release
+    score: 3
+    desc: 릴리스, 또는 비공식 출처가 전한 주요 변경
+    when:
+      change_type: [release, new_model, api_change, pricing, deprecation, security]
+
+  - id: R2_research_news
+    score: 2
+    desc: 연구, 정책 뉴스, 기타
+    when:
+      change_type: [research, policy, other]
+
+  - id: R1_opinion
+    score: 1
+    desc: 의견, 루머, 마케팅
+    when:
+      change_type: opinion
+
+adjustments:               # 보너스 합계는 max_total_bonus 까지만
+  max_total_bonus: 1
+  rules:
+    - id: A_coverage
+      delta: 1
+      desc: 3곳 이상이 같은 사건을 다룸
+      when: {coverage_gte: 3}
+    - id: A_hn_buzz
+      delta: 1
+      desc: HN 300점 이상
+      when: {hn_points_gte: 300}
+
+caps:
+  - id: C_community_only
+    max: 3
+    desc: 커뮤니티(T3) 단독 출처는 사실로 취급하지 않음
+    when: {tier: T3}
