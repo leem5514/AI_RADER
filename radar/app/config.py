@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,21 +13,21 @@ class Settings(BaseSettings):
     # LLM
     anthropic_api_key: str = ""
     llm_model: str = "claude-haiku-5-5"
-    price_input_per_mtok: float = 0.10
-    price_output_per_mtok: float = 0.50
+    price_input_per_mtok: float = Field(0.10, gt=0)
+    price_output_per_mtok: float = Field(0.50, gt=0)
 
     # 비용 가드레일
-    monthly_budget_usd: float = 5.0
-    budget_warn_ratio: float = 0.8
-    max_llm_calls_per_run: int = 300
-    max_input_chars: int = 24000
-    max_output_tokens: int = 700
+    monthly_budget_usd: float = Field(5.0, gt=0, le=1000)
+    budget_warn_ratio: float = Field(0.8, gt=0, le=1)
+    max_llm_calls_per_run: int = Field(300, ge=1, le=5000)
+    max_input_chars: int = Field(24000, ge=1000, le=200000)
+    max_output_tokens: int = Field(1500, ge=200, le=8000)
 
     # 스케줄
-    run_interval_hours: float = 12
-    backfill_days: int = 14
-    collect_overlap_hours: int = 48       # 마지막 성공보다 이만큼 앞부터 다시 조회
-    min_force_interval_minutes: int = 10  # only_if_due 없이 강제 실행할 때 최소 간격
+    run_interval_hours: float = Field(12, gt=0)
+    backfill_days: int = Field(14, ge=0, le=90)
+    collect_overlap_hours: int = Field(48, ge=0, le=24 * 14)  # 마지막 성공보다 이만큼 앞부터 재조회
+    min_force_interval_minutes: int = Field(10, ge=0)  # 강제 실행 최소 간격
 
     # API
     radar_api_token: str = ""             # /run 호출에 X-Radar-Token 헤더 필수

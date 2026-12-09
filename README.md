@@ -50,6 +50,18 @@ AI 업계의 공식 변경사항(가격·지원 종료·API 변경·릴리스)�
 7. n8n 에서 radar-api 를 부를 때: HTTP Request 노드 URL `http://radar-api:8000/run?only_if_due=true`,
    인증은 **Header Auth credential** (`X-Radar-Token` = .env 의 토큰) 로 저장한다. 워크플로우에 토큰을 직접 쓰지 않는다.
 
+## 실제 실행 스모크 테스트 (v1.2)
+실제 키·실제 소스로 1회 돌려 보고서를 만든다. 운영 DB 와 분리된 `data/smoke/` 를 쓴다.
+```bash
+# .env 에 ANTHROPIC_API_KEY, RADAR_API_TOKEN, N8N_VERSION 필수 (compose 가 N8N_VERSION 없으면 거부)
+docker compose build radar-api
+docker compose run --rm radar-api python -m app.tools.smoke          # 예산 $0.30, 호출 25회, 백필 3일
+cat data/smoke/report.md
+```
+- 상한 조정: `-e SMOKE_BUDGET_USD=0.5 -e SMOKE_MAX_CALLS=40` · 초기화: `--reset` · Sheets 포함: `--sheets`
+- 페이지 감시는 첫 실행에서 기준 스냅샷만 남긴다. 변경 감지는 다음 날 한 번 더 실행해서 확인
+- 실행 전 Anthropic 콘솔에서 월 사용 한도를 걸어 둘 것 (코드 상한과 별개의 최종 방어선)
+
 ## API
 | 메서드 | 경로 | 설명 |
 |---|---|---|
@@ -102,6 +114,7 @@ pip install -r requirements.txt && python -m pytest -q
 
 ## 진행 상황
 - [x] Day 1 — 수집(RSS/API/Scrapy/Playwright), 정규화·diff, Claude 추출, 규칙 점수, 중복 병합·재점수, 예산 가드, `/run` API, Sheets upsert
+- [x] v1.2 — 사건 1:N(events) + 사건별 근거 검증(주장-근거 대조, 삭제 줄 제외), 분석·재시도를 수집 주기와 분리(maintenance 실행), 원문 수집 상태 영속화, 호출 시도 카운트·비용 예약/정산, 공통 HTTP 경로, 스모크 테스트 도구 (테스트 84개)
 - [x] v1.1 핫픽스 — 외부 리뷰 반영: 유실 방지 트랜잭션, 검증 게이트, 출처 분리, 재시도, 출력 검증, 호출별 비용, SSRF 완화, 토큰 인증 (테스트 62개)
 - [ ] Day 2 — n8n 워크플로우(30분 체크 · 금요일 리포트 · 마감 리마인더), Discord 봇(이모지 피드백 동기화), 관련도 가중치 학습, Gmail 주간 리포트
 - [ ] 운영 1~2주 — 판정 일치율, 무시율, 수집 성공률, 비용 기록

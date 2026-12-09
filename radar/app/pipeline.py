@@ -1,16 +1,22 @@
 """
-한 번의 실행 = 수집 → 원문/페이지 크롤링 → 변경 감지 → LLM 추출 → 검증·규칙 점수 → Sheets 동기화
+실행 두 종류
+- full        : 수집 → 원문/페이지 크롤링 → 변경 감지 → 분석 → 동기화 (RUN_INTERVAL_HOURS 마다)
+- maintenance : 원문 크롤링 대기분 → 분석·재시도 → 동기화 (수집 시점이 아니어도 할 일이 있으면, 30분마다)
 
-v1.1 핫픽스 요약
-- 수집 체크포인트는 항목 저장과 같은 트랜잭션에서만 전진 (중간 장애 시 유실 방지)
-- 마지막 성공 시각보다 COLLECT_OVERLAP_HOURS 앞부터 다시 조회 (늦게 올라온 글 포착, 중복은 id 로 거름)
-- 스냅샷과 변경 이벤트를 같은 트랜잭션으로 저장, 이벤트 id 는 스냅샷 id 기반 (A→B→A→B 도 감지)
-- 출처는 item_sources 에 각자 보존. 비공식 분석을 공식 등급으로 승격하지 않음
-  · 같은 URL 이 공식 소스로 다시 들어오면 공식 본문으로 교체해 '재분석'
-  · 제목이 비슷한 공식 글이 나중에 오면 공식 글이 대표 항목이 되고 기존 항목은 중복으로 내려감
-- LLM 출력은 Pydantic 검증, 실패·일시 오류는 지수 백오프로 재시도 (최대 3회)
-- 호출 전 최대 비용 확인, 호출마다 비용 즉시 기록
-- 알림 등급: 공식 + 검증 통과일 때만 urgent, 그 외 알림감은 review
+v1.1
+- 체크포인트는 항목 저장과 같은 트랜잭션, 직전 성공보다 COLLECT_OVERLAP_HOURS 앞부터 재조회
+- 스냅샷과 변경 이벤트는 한 트랜잭션, 이벤트 id 는 스냅샷 id 기반
+- 출처는 item_sources 에 각자 보존, 등급 승격 없음
+- LLM 출력 Pydantic 검증, 실패는 재시도
+
+v1.2
+- 문서 → 변경 사건 1:N (events). 알림·점수·Sheets 행은 사건 단위
+- 사건마다 근거 문장 1개로 검증. 변경 감지는 '추가된 줄 + 변경 후 스냅샷'으로만 검증 (삭제 줄 제외)
+- 재시도·분석·동기화를 수집 주기와 분리 (maintenance 실행) → 실제로 30분/60분 뒤 재시도
+- 원문 수집 상태(fetch_status)를 DB 에 남겨 중단돼도 다음 실행에서 이어서 수집
+- 호출 시도 단위로 한도 계산, 호출 전 비용 예약 후 정산
+- 리다이렉트로 허용 도메인 밖에 도착한 응답은 출처 신뢰를 잃으므로 버림
+- 짧은(렌더링 실패 의심) 스냅샷도 실행의 실패 소스로 집계
 """
 
 import json
@@ -26,27 +32,28 @@ from .collect.apis import collect_hf_papers, collect_hn
 from .collect.feeds import collect_rss
 from .collect.fetcher import Fetcher, ScrapyFetcher, cleanup_runs
 from .config import Settings, load_sources, load_yaml
-from .db import DB, iso, parse_iso
+from .db import DB, MAX_FETCH_ATTEMPTS, iso, parse_iso
 from .diff import compute_diff, content_hash, normalize_lines
 from .llm import (AnalysisResult, Analyzer, BudgetExceeded, BudgetGuard, ClaudeAnalyzer,
                   estimate_tokens, is_permanent_error)
 from .models import TIER_RANK, RawItem, canonical_url, make_id, utcnow
-from .netsafe import UnsafeUrl, allowed_domains_for, check_url
+from .netsafe import UnsafeUrl, allowed_domains_for, check_url, domain_allowed, host_of
 from .normalize import extract_main
 from .scoring import alert_level, build_fields, compute_importance, compute_relevance, \
     keyword_match
 from .sheets import SheetsSync
 from .validation import OutputInvalid, build_validator, injection_suspect, validate_facts, \
-    verify_facts
+    verify_change
 
 log = logging.getLogger(__name__)
 
 FAILURE_ALERT_THRESHOLD = 3
-FAILED_RUN_RATIO = 0.5          # 이 비율 이상 소스가 실패하면 실행을 실패로 보고 30분 뒤 재시도
+FAILED_RUN_RATIO = 0.5
 MIN_SNAPSHOT_CHARS = 200
 SNAPSHOT_SHRINK_RATIO = 0.3
 MAX_RETRIES = 3
 RETRY_BASE_MINUTES = 30
+ALERT_RANK = {"urgent": 3, "normal": 2, "review": 1, "none": 0}
 _NON_WORD = re.compile(r"[^\w\s]")
 
 
@@ -79,56 +86,62 @@ class Pipeline:
         last = self.db.last_success_run()
         if not last or not last.get("finished_at"):
             return True
-        elapsed = utcnow() - parse_iso(last["finished_at"])
-        return elapsed >= timedelta(hours=self.s.run_interval_hours)
+        return utcnow() - parse_iso(last["finished_at"]) >= timedelta(
+            hours=self.s.run_interval_hours)
+
+    def has_due_work(self) -> bool:
+        return self.db.has_due_work()
 
     # ------------------------------------------------------------------ 실행
-    def run(self) -> dict[str, Any]:
-        self.run_id = run_id = self.db.start_run()
+    def run(self, kind: str = "full") -> dict[str, Any]:
+        self.run_id = run_id = self.db.start_run(kind)
         stats: Counter = Counter()
         failed: list[dict] = []
         warnings: list[str] = []
         guard: BudgetGuard | None = None
-        status, error = "failed", None
-        attempted = 0
-        log.info("run %s started", run_id)
+        status, error, attempted = "failed", None, 0
+        log.info("%s run %s started", kind, run_id)
 
         try:
             sources = load_sources(self.s.config_dir)
             by_id = {s["id"]: s for s in sources}
+            unverified = [s["id"] for s in sources if not s.get("verified")]
+            if kind == "full" and unverified:
+                warnings.append(f"{len(unverified)} sources not verified yet "
+                                "(run app.tools.check_sources)")
 
-            # 1) 피드·API 수집 → 소스 단위 트랜잭션으로 저장 + 체크포인트
-            fetch_reqs: list[dict] = []
-            for src in sources:
-                attempted += 1
-                if src["kind"] == "page_watch":
-                    req = self._watch_request(src, failed, warnings)
-                    if req:
-                        fetch_reqs.append(req)
-                    continue
-                fetch_reqs.extend(self._collect_and_store(src, stats, failed, warnings))
+            # 1) 수집 (full 만)
+            watch_reqs: list[dict] = []
+            if kind == "full":
+                for src in sources:
+                    attempted += 1
+                    if src["kind"] == "page_watch":
+                        req = self._watch_request(src, failed, warnings)
+                        if req:
+                            watch_reqs.append(req)
+                    else:
+                        self._collect_and_store(src, stats, failed, warnings)
 
-            # 2) Scrapy 로 한 번에 크롤링
-            results = self.fetcher.fetch(fetch_reqs, self.s.runs_dir / str(run_id))
+            # 2) 크롤링: 페이지 감시 + DB 에 남아 있는 원문 수집 대기분
+            article_reqs = self._article_requests(by_id, warnings)
+            results = self.fetcher.fetch(watch_reqs + article_reqs,
+                                         self.s.runs_dir / str(run_id))
             for res in results:
                 src = by_id.get(res["source_id"])
                 if not src:
                     continue
                 try:
                     if res["purpose"] == "article":
-                        self._handle_article(res)
+                        self._handle_article(src, res, warnings)
                     elif res["purpose"] == "watch":
-                        if not res.get("ok"):
-                            self._fail(src, res.get("error", "fetch failed"), failed, warnings)
-                            continue
-                        if self._handle_watch(src, res, warnings):
+                        if self._handle_watch(src, res, failed, warnings):
                             stats["changes"] += 1
-                except Exception as e:  # 한 결과의 처리 실패가 나머지를 막지 않게
+                except Exception as e:
                     log.exception("processing %s failed", res.get("req_id"))
                     self._fail(src, f"processing failed: {e!r}", failed, warnings)
             cleanup_runs(self.s.runs_dir)
 
-            # 3) LLM 추출 + 검증 + 규칙 점수
+            # 3) 분석
             guard = BudgetGuard(
                 max_calls=self.s.max_llm_calls_per_run,
                 monthly_budget=self.s.monthly_budget_usd,
@@ -137,25 +150,18 @@ class Pipeline:
                 price_in=self.s.price_input_per_mtok,
                 price_out=self.s.price_output_per_mtok,
             )
-            stats["analyzed"] = self._analyze_pending(by_id, guard, warnings)
+            stats["analyzed"], stats["analysis_failed"] = self._analyze_pending(
+                by_id, guard, warnings)
             warnings.extend(guard.warnings)
 
             # 4) Sheets
             try:
                 stats["synced"] = self._sync_sheets(by_id)
-            except Exception as e:  # 시트 장애가 실행 전체를 실패시키지 않게. 다음 실행에서 재동기화
+            except Exception as e:
                 log.exception("sheets sync failed")
                 warnings.append(f"sheets sync failed: {e!r}"[:300])
 
-            fail_ratio = len({f["source_id"] for f in failed}) / attempted if attempted else 0
-            if not failed:
-                status = "success"
-            elif fail_ratio < FAILED_RUN_RATIO:
-                status = "partial"
-            else:
-                status = "failed"
-                warnings.append(f"{fail_ratio:.0%} of sources failed: run marked failed, "
-                                "will retry on next check")
+            status = self._run_status(kind, attempted, failed, stats, warnings)
         except Exception as e:
             log.exception("run %s failed", run_id)
             error = repr(e)[:1000]
@@ -165,73 +171,71 @@ class Pipeline:
                 collected=stats["collected"], new_items=stats["new_items"],
                 changes=stats["changes"], analyzed=stats["analyzed"],
                 failed_sources=failed, warnings=warnings,
-                llm_calls=guard.calls if guard else 0,
+                llm_calls=guard.attempts if guard else 0,
                 input_tokens=guard.input_tokens if guard else 0,
                 output_tokens=guard.output_tokens if guard else 0,
                 cost_usd=round(guard.cost, 6) if guard else 0,
             )
-        counts = {k: stats[k] for k in ("collected", "new_items", "changes", "analyzed", "synced")}
-        summary = {"run_id": run_id, "status": status, **counts, "failed_sources": failed,
-                   "warnings": warnings, "cost_usd": round(guard.cost, 4) if guard else 0}
+        counts = {k: stats[k] for k in ("collected", "new_items", "changes", "analyzed",
+                                        "analysis_failed", "synced")}
+        summary = {"run_id": run_id, "kind": kind, "status": status, **counts,
+                   "failed_sources": failed, "warnings": warnings,
+                   "llm_attempts": guard.attempts if guard else 0,
+                   "cost_usd": round(guard.cost, 4) if guard else 0}
         log.info("run %s finished: %s", run_id, summary)
         return summary
 
+    def _run_status(self, kind: str, attempted: int, failed: list, stats: Counter,
+                    warnings: list) -> str:
+        if stats["analysis_failed"] and not stats["analyzed"]:
+            warnings.append(f"all {stats['analysis_failed']} analyses failed this run")
+        if kind == "maintenance":
+            return "success" if not stats["analysis_failed"] else "partial"
+        fail_ratio = len({f["source_id"] for f in failed}) / attempted if attempted else 0
+        if not failed and not stats["analysis_failed"]:
+            return "success"
+        if fail_ratio < FAILED_RUN_RATIO:
+            return "partial"
+        warnings.append(f"{fail_ratio:.0%} of sources failed: run marked failed, "
+                        "collection will retry on next check")
+        return "failed"
+
     # ------------------------------------------------------------------ 수집
-    def _since(self, src: dict, state: dict):
+    def _since(self, state: dict):
         last = parse_iso(state.get("last_success_at"))
         if last is None:
             return utcnow() - timedelta(days=self.s.backfill_days)
         return last - timedelta(hours=self.s.collect_overlap_hours)
 
     def _fetch_feed(self, src: dict, state: dict) -> tuple[list[RawItem], dict]:
-        since, ua = self._since(src, state), self.s.user_agent
+        since, ua, dns = self._since(state), self.s.user_agent, self.resolve_dns
         if src["kind"] == "rss":
-            return collect_rss(src, state, since, ua)
+            return collect_rss(src, state, since, ua, resolve_dns=dns)
         if src["kind"] == "hf_papers":
-            return collect_hf_papers(src, since, ua, self.s.hf_papers_top_n), {}
+            return collect_hf_papers(src, since, ua, self.s.hf_papers_top_n, resolve_dns=dns), {}
         if src["kind"] == "hn":
-            return collect_hn(src, since, ua, self.s.hn_min_points), {}
+            return collect_hn(src, since, ua, self.s.hn_min_points, resolve_dns=dns), {}
         raise ValueError(f"unknown source kind: {src['kind']}")
 
     def _collect_and_store(self, src: dict, stats: Counter, failed: list,
-                           warnings: list) -> list[dict]:
+                           warnings: list) -> None:
         state = self.db.get_source_state(src["id"])
         try:
             raws, new_state = self._fetch_feed(src, state)
         except Exception as e:
             self._fail(src, repr(e), failed, warnings)
-            return []
-
-        new_ids: list[tuple[str, RawItem]] = []
+            return
         try:
-            with self.db.transaction():  # 전부 저장된 뒤에만 체크포인트(시각·ETag) 전진
+            with self.db.transaction():  # 전부 저장된 뒤에만 체크포인트 전진
                 for raw in raws:
-                    item_id, needs_fetch = self._ingest(raw, src)
-                    if item_id:
+                    if self._ingest(raw, src):
                         stats["new_items"] += 1
-                        if needs_fetch:
-                            new_ids.append((item_id, raw))
                 self.db.mark_source_success(src["id"], **new_state)
         except Exception as e:
             log.exception("store failed for %s", src["id"])
             self._fail(src, f"store failed: {e!r}", failed, warnings)
-            return []
+            return
         stats["collected"] += len(raws)
-
-        reqs = []
-        if src.get("fetch_full"):
-            allowed = allowed_domains_for(src)
-            for item_id, raw in new_ids:
-                try:
-                    check_url(raw.url, allowed, resolve_dns=self.resolve_dns)
-                except UnsafeUrl as e:
-                    warnings.append(f"skipped unsafe article url ({src['id']}): {e}")
-                    continue
-                reqs.append({"req_id": f"article:{item_id}", "purpose": "article",
-                             "item_id": item_id, "source_id": src["id"], "url": raw.url,
-                             "render": src.get("render", "static"),
-                             "selector": src.get("selector"), "allowed_domains": allowed})
-        return reqs
 
     def _watch_request(self, src: dict, failed: list, warnings: list) -> dict | None:
         allowed = allowed_domains_for(src)
@@ -244,16 +248,38 @@ class Pipeline:
                 "url": src["url"], "render": src.get("render", "static"),
                 "selector": src.get("selector"), "allowed_domains": allowed}
 
+    def _article_requests(self, by_id: dict, warnings: list) -> list[dict]:
+        """fetch_status='pending' 인 항목 → 원문 수집 요청 (지난 실행에서 못 받은 것 포함)"""
+        reqs = []
+        for item in self.db.pending_fetches():
+            src = by_id.get(item["source_id"])
+            if not src:
+                self.db.update_item(item["id"], fetch_status="failed")
+                continue
+            allowed = allowed_domains_for(src)
+            try:
+                check_url(item["url"], allowed, resolve_dns=self.resolve_dns)
+            except UnsafeUrl as e:
+                warnings.append(f"skipped unsafe article url ({src['id']}): {e}")
+                self.db.update_item(item["id"], fetch_status="failed")
+                continue
+            reqs.append({"req_id": f"article:{item['id']}", "purpose": "article",
+                         "item_id": item["id"], "source_id": src["id"], "url": item["url"],
+                         "render": src.get("render", "static"),
+                         "selector": src.get("selector"), "allowed_domains": allowed})
+        return reqs
+
     def _fail(self, src: dict, error: str, failed: list, warnings: list) -> None:
         n = self.db.mark_source_failure(src["id"], error)
         failed.append({"source_id": src["id"], "error": error[:200], "consecutive": n})
         if n >= FAILURE_ALERT_THRESHOLD:
             warnings.append(f"source {src['id']} failed {n} times in a row")
 
-    def _ingest(self, raw: RawItem, src: dict) -> tuple[str | None, bool]:
-        """반환: (새로 저장한 id 또는 None, 원문 보강 크롤링이 필요한지)"""
+    def _ingest(self, raw: RawItem, src: dict) -> bool:
+        """새 항목을 저장했거나 공식 본문으로 재분석 대상이 됐으면 True"""
         item_id = make_id(canonical_url(raw.url))
         hn = raw.extra.get("hn_points", 0)
+        fetch = "pending" if src.get("fetch_full") else None
         existing = self.db.get_item(item_id)
 
         if existing:
@@ -266,17 +292,18 @@ class Pipeline:
                                     title=raw.title,
                                     content=raw.content[: self.s.max_input_chars * 2],
                                     status="new", analysis_json=None, importance=None,
-                                    alert=None, notify=0, retry_count=0, synced=0)
-                return item_id, bool(src.get("fetch_full"))
+                                    alert=None, notify=0, retry_count=0, synced=0,
+                                    fetch_status=fetch, fetch_attempts=0)
+                return True
             canon = self.db.get_item(canon_id)
             if canon and canon["status"] == "analyzed":
-                self._rescore(canon)  # 출처 수·HN 점수 변화 반영
-            return None, False
+                self._rescore(canon)
+            return False
 
         status = "new"
         if (src["kind"] == "hn" or src.get("keyword_filter")) and not keyword_match(
                 f"{raw.title} {raw.content[:500]}", self.taxonomy.get("ai_keywords", [])):
-            status = "filtered"  # LLM 호출 전 1차 필터 (비용 절감)
+            status = "filtered"
 
         dup_of = self._find_duplicate(raw, src) if status == "new" else None
         self.db.insert_item({
@@ -284,34 +311,31 @@ class Pipeline:
             "title": raw.title, "content": raw.content[: self.s.max_input_chars * 2],
             "published_at": iso(raw.published_at), "tier": src["tier"], "extra": raw.extra,
             "status": "duplicate" if dup_of else status, "duplicate_of": dup_of,
+            "fetch_status": fetch if status == "new" and not dup_of else None,
         })
-
         if not dup_of:
             self.db.link_source(item_id, src["id"], raw.url, src["tier"], hn)
-            return item_id, status == "new"
+            return True
 
         canon = self.db.get_item(dup_of)
         if _rank(src["tier"]) < _rank(canon["tier"]):
-            # 더 신뢰할 수 있는 출처가 같은 사건을 다룸 → 이 글이 대표가 되어 자기 본문으로 분석
-            self.db.update_item(item_id, status="new", duplicate_of=None)
+            # 더 신뢰할 수 있는 출처가 같은 사건을 다룸 → 이 글이 대표, 기존 사건은 superseded
+            self.db.update_item(item_id, status="new", duplicate_of=None, fetch_status=fetch)
             self.db.link_source(item_id, src["id"], raw.url, src["tier"], hn)
             self.db.move_links(dup_of, item_id)
             self.db.update_item(dup_of, status="duplicate", duplicate_of=item_id,
                                 alert="none", notify=0)
+            self.db.supersede_item_events(dup_of, item_id)
             self.db._exec("UPDATE items SET duplicate_of = ? WHERE duplicate_of = ?",
                           (item_id, dup_of))
-            return item_id, True
+            return True
 
         self.db.link_source(dup_of, src["id"], raw.url, src["tier"], hn)
         if canon["status"] == "analyzed":
             self._rescore(canon)
-        return item_id, False
+        return True
 
     def _find_duplicate(self, raw: RawItem, src: dict) -> str | None:
-        """
-        다른 출처의 같은 사건 찾기. 같은 출처끼리는 비교하지 않고(v1.0.1 vs v1.0.2 오탐 방지),
-        4단어 미만 제목도 비교하지 않음("v0.6.3" 같은 릴리스명 오탐 방지).
-        """
         title = _norm_title(raw.title)
         if len(title.split()) < 4:
             return None
@@ -323,54 +347,72 @@ class Pipeline:
         return None
 
     # ------------------------------------------------------------------ 크롤링 결과
-    def _handle_article(self, res: dict) -> None:
-        if not res.get("ok"):
-            log.info("article fetch failed (feed summary kept): %s", res.get("error"))
-            return
+    def _landed_in_allowed(self, src: dict, res: dict) -> bool:
+        final = res.get("final_url") or res["url"]
+        return domain_allowed(host_of(final), allowed_domains_for(src))
+
+    def _handle_article(self, src: dict, res: dict, warnings: list) -> None:
         item = self.db.get_item(res["item_id"])
         if not item:
             return
+        ok = res.get("ok") and self._landed_in_allowed(src, res)
+        if res.get("ok") and not ok:
+            warnings.append(f"article redirected outside allowed domains: {res.get('final_url')}")
+        if not ok:
+            n = item["fetch_attempts"] + 1
+            # 실패가 쌓이면 피드 요약으로 분석 진행
+            self.db.update_item(item["id"], fetch_attempts=n,
+                                fetch_status="failed" if n >= MAX_FETCH_ATTEMPTS else "pending")
+            return
         text = extract_main(res["html"], res.get("final_url"), res.get("selector"))
+        fields: dict[str, Any] = {"fetch_status": "done"}
         if len(text) > len(item["content"]):
-            self.db.update_item(item["id"], content=text[: self.s.max_input_chars * 2])
+            fields["content"] = text[: self.s.max_input_chars * 2]
+        self.db.update_item(item["id"], **fields)
 
-    def _handle_watch(self, src: dict, res: dict, warnings: list) -> bool:
+    def _handle_watch(self, src: dict, res: dict, failed: list, warnings: list) -> bool:
+        if not res.get("ok"):
+            self._fail(src, res.get("error", "fetch failed"), failed, warnings)
+            return False
+        if not self._landed_in_allowed(src, res):
+            self._fail(src, f"redirected outside allowed domains: {res.get('final_url')}",
+                       failed, warnings)
+            return False
         text = extract_main(res["html"], res.get("final_url"), src.get("selector"))
         ignore = src.get("ignore_patterns", [])
         h = content_hash(normalize_lines(text, ignore))
         last = self.db.last_snapshot(src["id"])
 
-        # 렌더링 실패로 본문이 비었을 때 "전부 삭제됨"으로 오탐하지 않도록
         if len(text) < MIN_SNAPSHOT_CHARS or (
                 last and len(text) < len(last["content"]) * SNAPSHOT_SHRINK_RATIO):
-            warnings.append(f"suspicious snapshot for {src['id']} ({len(text)} chars), skipped")
-            self.db.mark_source_failure(src["id"], "suspicious snapshot")
+            self._fail(src, f"suspicious snapshot ({len(text)} chars), skipped", failed, warnings)
             return False
         self.db.mark_source_success(src["id"])
 
         if last is None:
-            self.db.insert_snapshot(src["id"], h, text)  # 기준 스냅샷. 알림 없음
+            self.db.insert_snapshot(src["id"], h, text)
             return False
         if last["content_hash"] == h:
             return False
         d = compute_diff(last["content"], text, ignore)
 
-        with self.db.transaction():  # 스냅샷과 변경 이벤트는 함께 저장되거나 함께 취소
+        with self.db.transaction():
             snap_id = self.db.insert_snapshot(src["id"], h, text)
             if d is None:
                 return False
+            item_id = make_id(src["id"], "snapshot", str(snap_id))
             self.db.insert_item({
-                "id": make_id(src["id"], "snapshot", str(snap_id)),
-                "source_id": src["id"], "kind": "change", "url": src["url"],
+                "id": item_id, "source_id": src["id"], "kind": "change", "url": src["url"],
                 "title": f"[변경 감지] {src['name']}",
                 "content": d.as_llm_input(self.s.max_input_chars),
+                # 검증용 원문: 추가된 줄 + 변경 후 스냅샷. 삭제된 줄은 현재 사실이 아님
+                "verify_text": "\n".join(d.added) + "\n" + text,
                 "published_at": iso(utcnow()), "tier": src["tier"],
                 "extra": {"added_lines": len(d.added), "removed_lines": len(d.removed),
                           "snapshot_id": snap_id, "prev_snapshot_id": last["id"]},
                 "status": "new",
             })
-            self.db.link_source(make_id(src["id"], "snapshot", str(snap_id)), src["id"],
-                                src["url"], src["tier"])
+            self.db.link_source(item_id, src["id"], src["url"], src["tier"])
         return True
 
     # ------------------------------------------------------------------ 분석
@@ -384,21 +426,22 @@ class Pipeline:
         est = getattr(self.analyzer, "estimate_input_tokens", None)
         if est:
             return est(item, src, item["content"])
-        return estimate_tokens(item["content"][: self.s.max_input_chars]) + 1500
+        return estimate_tokens(item["content"][: self.s.max_input_chars]) + 6000
 
-    def _analyze_pending(self, by_id: dict, guard: BudgetGuard, warnings: list) -> int:
+    def _analyze_pending(self, by_id: dict, guard: BudgetGuard,
+                         warnings: list) -> tuple[int, int]:
         pending = self.db.items_to_analyze()
         if not pending:
-            return 0
+            return 0, 0
         if self.analyzer is None:
             warnings.append("ANTHROPIC_API_KEY not set: analysis skipped")
-            return 0
+            return 0, 0
 
-        done = 0
+        done = failed = 0
         for idx, item in enumerate(pending):
             src = by_id.get(item["source_id"], {"name": item["source_id"], "tier": item["tier"]})
             try:
-                guard.check(self._estimate(item, src), self.s.max_output_tokens)
+                reserve = guard.check(self._estimate(item, src), self.s.max_output_tokens)
             except BudgetExceeded as e:
                 warnings.append(f"analysis paused: {e}; {len(pending) - idx} items queued")
                 for rest in pending[idx:]:
@@ -406,12 +449,13 @@ class Pipeline:
                         self.db.update_item(rest["id"], status="pending_budget")
                 break
 
+            usage_id = self.db.reserve_usage(self.run_id, item["id"], reserve)
             try:
                 res: AnalysisResult = self.analyzer.analyze(item, src, item["content"])
             except Exception as e:
-                # 응답을 못 받은 실패는 과금되지 않음. 기록은 남김
-                self.db.record_usage(self.run_id, item["id"], "api_error", 0, 0, 0.0)
+                self.db.settle_usage(usage_id, "api_error", 0, 0, 0.0)  # 응답 없음 = 과금 없음
                 self._fail_item(item, e, permanent=is_permanent_error(e))
+                failed += 1
                 continue
 
             cost = guard.record(res.input_tokens, res.output_tokens)
@@ -420,22 +464,22 @@ class Pipeline:
                     raise OutputInvalid("response truncated (max_tokens)")
                 if res.facts is None:
                     raise OutputInvalid("no tool_use block in response")
-                facts = validate_facts(res.facts, self.validator)
+                doc = validate_facts(res.facts, self.validator)
             except OutputInvalid as e:
-                self.db.record_usage(self.run_id, item["id"], "invalid_output",
-                                     res.input_tokens, res.output_tokens, cost)
+                self.db.settle_usage(usage_id, "invalid_output", res.input_tokens,
+                                     res.output_tokens, cost)
                 self._fail_item(item, e, permanent=False)
+                failed += 1
                 continue
-            self.db.record_usage(self.run_id, item["id"], "ok",
-                                 res.input_tokens, res.output_tokens, cost)
+            self.db.settle_usage(usage_id, "ok", res.input_tokens, res.output_tokens, cost)
 
-            if not facts["is_ai_related"]:
+            if not doc["is_ai_related"]:
                 self.db.update_item(item["id"], status="irrelevant", last_error=None,
-                                    analysis_json=json.dumps(facts, ensure_ascii=False))
+                                    analysis_json=json.dumps(doc, ensure_ascii=False))
                 continue
-            self._score_and_save(item, facts)
+            self._score_and_save(item, doc)
             done += 1
-        return done
+        return done, failed
 
     def _fail_item(self, item: dict, e: Exception, permanent: bool) -> None:
         n = item["retry_count"] + 1
@@ -448,39 +492,54 @@ class Pipeline:
         self.db.update_item(item["id"], status="retry", retry_count=n,
                             next_retry_at=iso(nxt), last_error=err)
 
-    def _score_and_save(self, item: dict, facts: dict, checks: dict | None = None) -> None:
-        if checks is None:
-            checks = verify_facts(facts, item["content"])
-            checks["injection_suspect"] = injection_suspect(item["content"])
+    def _score_and_save(self, item: dict, doc: dict) -> None:
+        verify_text = item.get("verify_text") or item["content"]
+        suspect = injection_suspect(item["title"], item["content"])
         src_stats = self.db.source_stats(item["id"])
-        fields = build_fields(facts, item["tier"], src_stats["coverage"],
-                              src_stats["hn_points"], checks)
-        importance, applied = compute_importance(fields, self.rules)
-        relevance = compute_relevance(importance, facts.get("layer_primary", "other"),
-                                      self.taxonomy)
-        alert = alert_level(importance, relevance, item["tier"], checks, self.taxonomy)
-        self.db.update_item(
-            item["id"], status="analyzed",
-            analysis_json=json.dumps(facts, ensure_ascii=False),
-            importance=importance, applied_rules=",".join(applied), relevance=relevance,
-            alert=alert, notify=int(alert in ("urgent", "normal")),
-            checks_json=json.dumps(checks), coverage=src_stats["coverage"],
-            synced=0, last_error=None,
-        )
+        layer = doc.get("layer_primary", "other")
+        events = []
+        for i, ch in enumerate(doc["changes"]):
+            checks = verify_change(ch, verify_text)
+            checks["injection_suspect"] = suspect
+            fields = build_fields({**ch, "layer_primary": layer}, item["tier"],
+                                  src_stats["coverage"], src_stats["hn_points"], checks)
+            importance, applied = compute_importance(fields, self.rules)
+            relevance = compute_relevance(importance, layer, self.taxonomy)
+            events.append({
+                "id": make_id(item["id"], "event", str(i)), "item_id": item["id"], "idx": i,
+                "change_type": ch["change_type"], "breaking": int(ch["breaking"]),
+                "deadline": ch["deadline"], "price_direction": ch["price_direction"],
+                "summary_ko": ch["summary_ko"], "evidence": ch["evidence"],
+                "checks_json": json.dumps(checks, ensure_ascii=False),
+                "importance": importance, "applied_rules": ",".join(applied),
+                "relevance": relevance,
+                "alert": alert_level(importance, relevance, item["tier"], checks, self.taxonomy),
+            })
+        with self.db.transaction():
+            self.db.replace_events(item["id"], events)
+            top = max(events, key=lambda e: (e["importance"], ALERT_RANK[e["alert"]]))
+            self.db.update_item(
+                item["id"], status="analyzed",
+                analysis_json=json.dumps(doc, ensure_ascii=False),
+                importance=top["importance"], applied_rules=top["applied_rules"],
+                relevance=top["relevance"], alert=top["alert"],
+                notify=int(any(e["alert"] in ("urgent", "normal") for e in events)),
+                checks_json=top["checks_json"], coverage=src_stats["coverage"],
+                synced=0, last_error=None,
+            )
 
     def _rescore(self, item: dict) -> None:
-        facts = json.loads(item["analysis_json"] or "{}")
-        if facts:
-            checks = json.loads(item["checks_json"] or "{}") or None
-            self._score_and_save(item, facts, checks)
+        doc = json.loads(item["analysis_json"] or "{}")
+        if doc.get("changes"):
+            self._score_and_save(item, doc)
 
     # ------------------------------------------------------------------ 동기화
     def _sync_sheets(self, by_id: dict) -> int:
         if self._sheets is None:
             self._sheets = SheetsSync(self.s)
-        items = self.db.unsynced_items()
-        if not self._sheets.enabled or not items:
+        events = self.db.unsynced_events()
+        if not self._sheets.enabled or not events:
             return 0
-        n = self._sheets.upsert(items, {k: v["name"] for k, v in by_id.items()})
-        self.db.mark_synced([i["id"] for i in items])
+        n = self._sheets.upsert(events, {k: v["name"] for k, v in by_id.items()})
+        self.db.mark_events_synced([e["id"] for e in events])
         return n

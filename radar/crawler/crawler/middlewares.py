@@ -7,7 +7,7 @@ import ipaddress
 
 from scrapy.exceptions import IgnoreRequest
 
-from app.netsafe import UnsafeUrl, check_url, host_of
+from app.netsafe import UnsafeUrl, check_url, host_of, ip_is_public
 
 BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
 
@@ -47,6 +47,7 @@ def abort_request(pw_request) -> bool:
     if host in ("localhost",) or host.endswith((".localhost", ".internal")):
         return True
     try:
-        return not ipaddress.ip_address(host).is_global
+        ipaddress.ip_address(host.strip("[]"))
+        return not ip_is_public(host.strip("[]"))
     except ValueError:
         return False  # 호스트명은 DNS 검사를 하지 않음 (이벤트 루프 차단 방지). README 참고

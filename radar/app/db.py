@@ -5,6 +5,14 @@ v1.1
 - item_sources: 사건 하나에 여러 출처를 각자 보존 (등급 승격 없음)
 - llm_usage: 호출마다 즉시 기록 → 프로세스가 죽어도 비용이 사라지지 않음
 - 재시도 컬럼, 경량 마이그레이션
+
+v1.2
+- events: 문서 하나에서 나온 변경 사건들 (1:N). 알림·Sheets 행의 단위
+- items.verify_text: 사실 검증용 원문 (변경 감지에서는 추가된 줄 + 변경 후 스냅샷, 삭제 줄 제외)
+- items.fetch_status: 원문 수집 상태를 DB 에 남겨 중단돼도 이어서 처리
+- runs.kind: full(수집 포함) / maintenance(분석·재시도·동기화만)
+- llm_usage: 호출 전 'reserved' 행으로 예상 비용을 먼저 기록하고, 응답 후 실제 값으로 정산
+- 기동 시 'running' 으로 남은 실행을 interrupted 로 정리, v1.0 실행 비용을 llm_usage 로 이관
 """
 
 import json
@@ -99,12 +107,34 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     run_id        INTEGER,
     item_id       TEXT,
     at            TEXT NOT NULL,
-    status        TEXT NOT NULL,   -- ok | invalid_output | truncated | api_error
+    status        TEXT NOT NULL,   -- reserved | ok | invalid_output | api_error | migrated
     input_tokens  INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd      REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_usage_at ON llm_usage(at);
+
+CREATE TABLE IF NOT EXISTS events (
+    id              TEXT PRIMARY KEY,
+    item_id         TEXT NOT NULL,
+    idx             INTEGER NOT NULL,
+    change_type     TEXT NOT NULL,
+    breaking        INTEGER NOT NULL DEFAULT 0,
+    deadline        TEXT NOT NULL DEFAULT '',
+    price_direction TEXT NOT NULL DEFAULT 'none',
+    summary_ko      TEXT NOT NULL,
+    evidence        TEXT NOT NULL,
+    checks_json     TEXT NOT NULL DEFAULT '{}',
+    importance      INTEGER,
+    applied_rules   TEXT,
+    relevance       REAL,
+    alert           TEXT,                    -- urgent | normal | review | none
+    state           TEXT NOT NULL DEFAULT 'active',  -- active | superseded
+    superseded_by   TEXT,
+    synced          INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_item ON events(item_id);
 """
 
 # v1.0 → v1.1 에서 items 에 추가된 컬럼 (기존 DB 자동 보강)
@@ -113,7 +143,12 @@ ITEM_MIGRATIONS = {
     "retry_count": "INTEGER NOT NULL DEFAULT 0",
     "next_retry_at": "TEXT",
     "last_error": "TEXT",
+    "verify_text": "TEXT",
+    "fetch_status": "TEXT",          # NULL(불필요) | pending | done | failed
+    "fetch_attempts": "INTEGER NOT NULL DEFAULT 0",
 }
+RUN_MIGRATIONS = {"kind": "TEXT NOT NULL DEFAULT 'full'"}
+MAX_FETCH_ATTEMPTS = 3
 
 KEEP_SNAPSHOTS = 5
 
@@ -139,10 +174,24 @@ class DB:
             self._migrate()
 
     def _migrate(self) -> None:
-        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(items)")}
-        for col, ddl in ITEM_MIGRATIONS.items():
-            if col not in have:
-                self.conn.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
+        for table, cols in (("items", ITEM_MIGRATIONS), ("runs", RUN_MIGRATIONS)):
+            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for col, ddl in cols.items():
+                if col not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        # v1.0 → v1.1+: 실행 단위로만 남아 있던 비용을 llm_usage 로 이관 (월 예산 계산 누락 방지)
+        if not self.conn.execute("SELECT 1 FROM llm_usage LIMIT 1").fetchone():
+            self.conn.execute(
+                "INSERT INTO llm_usage (run_id, at, status, input_tokens, output_tokens, cost_usd) "
+                "SELECT id, started_at, 'migrated', input_tokens, output_tokens, cost_usd "
+                "FROM runs WHERE cost_usd > 0")
+        # 이전 프로세스가 죽으면서 남긴 '실행 중' 기록 정리
+        self.conn.execute("UPDATE runs SET status = 'failed', error = 'interrupted' "
+                          "WHERE status = 'running'")
+        # v1.1 이하 기존 항목도 출처 연결 보강
+        self.conn.execute(
+            "INSERT OR IGNORE INTO item_sources (item_id, source_id, url, tier, hn_points, seen_at) "
+            "SELECT id, source_id, url, tier, 0, created_at FROM items WHERE duplicate_of IS NULL")
 
     # ---------- 트랜잭션 ----------
     @contextmanager
@@ -239,18 +288,59 @@ class DB:
     def items_to_analyze(self, limit: int = 1000) -> list[dict[str, Any]]:
         now = iso(utcnow())
         return self._all(
-            "SELECT * FROM items WHERE status IN ('new', 'pending_budget') "
-            "OR (status = 'retry' AND next_retry_at <= ?) ORDER BY created_at LIMIT ?",
-            (now, limit))
+            "SELECT * FROM items WHERE (fetch_status IS NULL OR fetch_status != 'pending') AND ("
+            "status IN ('new', 'pending_budget') OR (status = 'retry' AND next_retry_at <= ?)) "
+            "ORDER BY created_at LIMIT ?", (now, limit))
 
-    def unsynced_items(self) -> list[dict[str, Any]]:
-        return self._all("SELECT * FROM items WHERE status = 'analyzed' AND synced = 0 "
-                         "ORDER BY created_at")
+    def pending_fetches(self, limit: int = 200) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM items WHERE fetch_status = 'pending' "
+                         "ORDER BY created_at LIMIT ?", (limit,))
 
-    def mark_synced(self, ids: list[str]) -> None:
+    def has_due_work(self) -> bool:
+        """수집 시점이 아니어도 처리할 일이 있는가 (분석 대기·재시도·원문 수집·미동기화)"""
+        return bool(self.items_to_analyze(limit=1) or self.pending_fetches(limit=1)
+                    or self.unsynced_events())
+
+    # ---------- events ----------
+    def replace_events(self, item_id: str, events: list[dict[str, Any]]) -> None:
+        """재분석 시 이전 사건은 superseded 로 남기고(시트 행 정리용) 새 사건을 넣는다"""
+        with self.transaction():
+            new_ids = {e["id"] for e in events}
+            for old in self._all("SELECT id FROM events WHERE item_id = ? AND state = 'active'",
+                                 (item_id,)):
+                if old["id"] not in new_ids:
+                    self.update_event(old["id"], state="superseded", superseded_by=item_id,
+                                      alert="none", synced=0)
+            for e in events:
+                e = {**e, "created_at": e.get("created_at") or iso(utcnow()), "state": "active",
+                     "superseded_by": None, "synced": 0}
+                cols = ", ".join(e)
+                vals = ", ".join(f":{k}" for k in e)
+                updates = ", ".join(f"{k} = excluded.{k}" for k in e if k not in ("id", "created_at"))
+                self._exec(f"INSERT INTO events ({cols}) VALUES ({vals}) "
+                           f"ON CONFLICT(id) DO UPDATE SET {updates}", e)
+
+    def update_event(self, event_id: str, **fields: Any) -> None:
+        self._update("events", "id", event_id, fields)
+
+    def events_of(self, item_id: str, active_only: bool = True) -> list[dict[str, Any]]:
+        cond = "AND state = 'active'" if active_only else ""
+        return self._all(f"SELECT * FROM events WHERE item_id = ? {cond} ORDER BY idx", (item_id,))
+
+    def supersede_item_events(self, item_id: str, by_item: str) -> None:
+        self._exec("UPDATE events SET state = 'superseded', superseded_by = ?, alert = 'none', "
+                   "synced = 0 WHERE item_id = ? AND state = 'active'", (by_item, item_id))
+
+    def unsynced_events(self) -> list[dict[str, Any]]:
+        return self._all(
+            "SELECT e.*, i.source_id, i.tier, i.title, i.url, i.analysis_json, i.created_at AS "
+            "item_created_at FROM events e JOIN items i ON i.id = e.item_id "
+            "WHERE e.synced = 0 ORDER BY e.created_at, e.idx")
+
+    def mark_events_synced(self, ids: list[str]) -> None:
         with self.transaction():
             for i in ids:
-                self.update_item(i, synced=1)
+                self.update_event(i, synced=1)
 
     # ---------- item_sources ----------
     def link_source(self, item_id: str, source_id: str, url: str, tier: str,
@@ -293,8 +383,9 @@ class DB:
         return snap_id
 
     # ---------- runs ----------
-    def start_run(self) -> int:
-        return self._exec("INSERT INTO runs (started_at) VALUES (?)", (iso(utcnow()),)).lastrowid
+    def start_run(self, kind: str = "full") -> int:
+        return self._exec("INSERT INTO runs (started_at, kind) VALUES (?, ?)",
+                          (iso(utcnow()), kind)).lastrowid
 
     def finish_run(self, run_id: int, **fields: Any) -> None:
         for k in ("failed_sources", "warnings"):
@@ -303,20 +394,26 @@ class DB:
         self._update("runs", "id", run_id, {**fields, "finished_at": iso(utcnow())})
 
     def last_success_run(self) -> dict[str, Any] | None:
+        """수집 주기 판단용: 수집을 포함한(full) 실행만 센다"""
         return self._one("SELECT * FROM runs WHERE status IN ('success', 'partial') "
-                         "ORDER BY id DESC LIMIT 1")
+                         "AND kind = 'full' ORDER BY id DESC LIMIT 1")
 
     def latest_run(self) -> dict[str, Any] | None:
         return self._one("SELECT * FROM runs ORDER BY id DESC LIMIT 1")
 
     # ---------- llm_usage ----------
-    def record_usage(self, run_id: int | None, item_id: str | None, status: str,
-                     input_tokens: int, output_tokens: int, cost_usd: float) -> None:
-        """호출 직후 바로 커밋. 트랜잭션 밖에서 불러야 즉시 남는다."""
-        self._exec(
-            "INSERT INTO llm_usage (run_id, item_id, at, status, input_tokens, output_tokens, "
-            "cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, item_id, iso(utcnow()), status, input_tokens, output_tokens, cost_usd))
+    def reserve_usage(self, run_id: int | None, item_id: str | None, est_cost: float) -> int:
+        """호출 '전'에 예상 최대 비용을 기록. 응답 전에 프로세스가 죽어도 이 금액은 예산에 남는다"""
+        return self._exec(
+            "INSERT INTO llm_usage (run_id, item_id, at, status, cost_usd) "
+            "VALUES (?, ?, ?, 'reserved', ?)",
+            (run_id, item_id, iso(utcnow()), est_cost)).lastrowid
+
+    def settle_usage(self, usage_id: int, status: str, input_tokens: int, output_tokens: int,
+                     cost_usd: float) -> None:
+        self._update("llm_usage", "id", usage_id, {
+            "status": status, "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "cost_usd": cost_usd})
 
     def month_cost(self) -> float:
         month_prefix = utcnow().strftime("%Y-%m")

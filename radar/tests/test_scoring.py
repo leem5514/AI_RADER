@@ -1,5 +1,5 @@
 from app.scoring import alert_level, build_fields, compute_importance
-from app.validation import verify_facts
+from app.validation import date_in_text, parse_deadline, verify_change
 
 VERIFIED = {"evidence_ok": True, "deadline_ok": True, "verified": True}
 
@@ -74,26 +74,57 @@ def test_alert_weight_does_not_hide_floor(taxonomy):
     assert alert_level(4, 0.4, "T1", VERIFIED, taxonomy) == "none"
 
 
-# ---------------------------------------------------------------- 사실 검증
+# ---------------------------------------------------------------- 사실 검증 (사건 단위)
+def ch(**kw):
+    return {"change_type": "deprecation", "breaking": False, "deadline": "",
+            "evidence": "", **kw}
+
+
 def test_verify_detects_fabricated_evidence():
     src = "Model v2 will be retired on March 1, 2027.  Please migrate to v3."
-    ok = verify_facts({"evidence": ["Model v2 will be retired on March 1, 2027."],
-                       "deadline": "2027-03-01"}, src)
+    ok = verify_change(ch(evidence="Model v2 will be retired on March 1, 2027.",
+                          deadline="2027-03-01"), src)
     assert ok["verified"]
-    bad = verify_facts({"evidence": ["Model v2 retires next week."], "deadline": ""}, src)
+    bad = verify_change(ch(evidence="Model v2 retires next week."), src)
     assert not bad["evidence_ok"] and not bad["verified"]
 
 
 def test_verify_rejects_wrong_day_in_same_year():
-    """리뷰 2-4: 연도만 맞으면 통과하던 문제 (2027-03-01 원문, 2027-12-31 추출)"""
+    """리뷰 2-4"""
     src = "Model v2 will be retired on 2027-03-01."
-    r = verify_facts({"evidence": ["Model v2 will be retired on 2027-03-01."],
-                      "deadline": "2027-12-31"}, src)
+    r = verify_change(ch(evidence=src, deadline="2027-12-31"), src)
     assert r["deadline_ok"] is False and r["verified"] is False
+
+
+def test_deadline_must_be_in_the_evidence_sentence():
+    """v1.2: 원문 다른 곳(게시일 등)에 날짜가 있어도 근거 문장에 없으면 불통과"""
+    src = "Posted 2027-03-01. Model v2 will be retired soon."
+    r = verify_change(ch(evidence="Model v2 will be retired soon.", deadline="2027-03-01"), src)
+    assert r["deadline_ok"] is False
 
 
 def test_verify_accepts_common_date_formats():
     for text in ("retired on March 1, 2027", "retired on Mar 1, 2027", "retired on 1 March 2027",
                  "retired on 2027/03/01", "2027년 3월 1일 종료"):
-        r = verify_facts({"evidence": [text], "deadline": "2027-03-01"}, text)
+        r = verify_change(ch(evidence=text, deadline="2027-03-01"), text)
         assert r["deadline_ok"], text
+
+
+def test_date_boundaries_and_strict_format():
+    """리뷰 v1.1 5: 부분 문자열 일치, YYYYMMDD"""
+    d = parse_deadline("2027-03-01")
+    assert not date_in_text(d, "retired on 11 March 2027")
+    assert not date_in_text(d, "version 2027.3.15 released")
+    assert date_in_text(d, "retired on 1 March 2027.")
+    import pytest
+    with pytest.raises(ValueError):
+        parse_deadline("20270301")
+
+
+def test_claims_need_supporting_evidence():
+    r = verify_change(ch(change_type="security", breaking=True,
+                         evidence="The model is available."), "The model is available.")
+    assert set(r["unsupported_claims"]) == {"security", "breaking"} and not r["verified"]
+    r = verify_change(ch(change_type="pricing", evidence="Input price drops to $0.10 per MTok."),
+                      "Input price drops to $0.10 per MTok.")
+    assert r["claims_ok"]

@@ -15,6 +15,9 @@ DEFAULT_IGNORE = [
 ]
 
 
+MAX_LINE_CHARS = 400
+
+
 @dataclass
 class DiffResult:
     added: list[str]
@@ -37,6 +40,8 @@ class DiffResult:
             budget = int(max_chars * share) + carry
             body, used, kept = [], len(title) + 2, 0
             for line in lines:
+                if len(line) > MAX_LINE_CHARS:  # 긴 줄 하나가 뒤의 변경을 밀어내지 않게
+                    line = line[:MAX_LINE_CHARS] + " …(line truncated)"
                 if used + len(line) + 1 > budget:
                     break
                 body.append(line)

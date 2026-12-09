@@ -38,7 +38,9 @@ def build_fields(facts: dict[str, Any], tier: str, coverage: int, hn_points: int
         "official": tier == "T1",
         "tier": tier,
         "coverage": coverage,
-        "has_deadline": bool(facts.get("deadline")) and checks.get("deadline_ok", False),
+        # 마감일은 근거 문장 안에 있고, 그 근거가 현재 원문에서 확인될 때만 유효
+        "has_deadline": bool(facts.get("deadline")) and checks.get("deadline_ok", False)
+                        and checks.get("evidence_ok", False),
         "hn_points": hn_points,
     }
 

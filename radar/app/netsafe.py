@@ -29,9 +29,14 @@ def domain_allowed(host: str, allowed: list[str]) -> bool:
 
 
 def ip_is_public(ip: str) -> bool:
-    addr = ipaddress.ip_address(ip)
-    return not (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved
-                or addr.is_multicast or addr.is_unspecified)
+    """
+    v1.2: is_global 기준 (CGNAT 100.64.0.0/10 같은 공유 대역도 비공개로 봄).
+    IPv4-mapped IPv6(::ffff:127.0.0.1)는 안쪽 IPv4 로 풀어서 판단.
+    """
+    addr = ipaddress.ip_address(ip.split("%")[0])
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not addr.is_multicast
 
 
 def resolve(host: str) -> list[str]:

@@ -34,6 +34,8 @@ class Transient(Exception):
 
 
 class FakeAnalyzer:
+    """v1.2 출력 형식(changes[])을 흉내 내는 가짜 Claude. 일부러 틀린 출력도 만들 수 있다."""
+
     def __init__(self):
         self.calls = 0
         self.fail_next: list = []     # 예외 인스턴스 또는 'invalid' / 'truncated'
@@ -42,24 +44,42 @@ class FakeAnalyzer:
         self.calls += 1
         if self.fail_next:
             f = self.fail_next.pop(0)
-            if isinstance(f, Exception):
+            if isinstance(f, BaseException):
                 raise f
             if f == "invalid":
-                return AnalysisResult({"change_type": "nonsense"}, 900, 100, "tool_use")
+                return AnalysisResult({"changes": [{"change_type": "nonsense"}]}, 900, 100,
+                                      "tool_use")
             if f == "truncated":
                 return AnalysisResult(None, 900, 700, "max_tokens")
-        f = {"is_ai_related": True, "change_type": "release", "layer_primary": "model",
-             "layer_secondary": "none", "tags": [], "breaking": False, "deadline": "",
-             "price_direction": "none", "entities": [], "evidence": [item["title"]],
-             "summary_ko": "요약"}
+        ch = {"change_type": "release", "breaking": False, "deadline": "",
+              "price_direction": "none", "summary_ko": "요약", "evidence": item["title"]}
+        doc = {"is_ai_related": True, "summary_ko": "문서 요약", "layer_primary": "model",
+               "layer_secondary": "none", "tags": [], "entities": [], "changes": [ch]}
         if "Cooking" in item["title"]:
-            f["is_ai_related"] = False
-        if item["kind"] == "change" and "retired" in content:
-            line = next(l[2:] for l in content.splitlines() if l.startswith("+ ") and "retired" in l)
-            f.update(change_type="deprecation", deadline="2027-03-01", evidence=[line])
+            doc.update(is_ai_related=False, changes=[])
         if "launches" in item["title"]:
-            f.update(change_type="new_model")
-        return AnalysisResult(f, 1000, 200, "tool_use")
+            ch["change_type"] = "new_model"
+        if item["kind"] == "change":
+            added = [l[2:] for l in content.splitlines() if l.startswith("+ ")]
+            removed = [l[2:] for l in content.splitlines() if l.startswith("- ")]
+            ch["evidence"] = (added or ["x"])[0]
+            if any("retired" in l for l in added):
+                line = next(l for l in added if "retired" in l)
+                ch.update(change_type="deprecation", deadline="2027-03-01", evidence=line)
+            elif any("remain available" in l for l in added) and removed:
+                # 순진한 LLM: 삭제된 줄을 근거로 '지원 종료'라고 잘못 추출
+                ch.update(change_type="deprecation", deadline="2027-03-01", evidence=removed[0])
+        if "MULTI" in item["title"]:
+            doc["changes"] = [
+                {**ch, "change_type": "new_model", "evidence": "Model v4 launches today."},
+                {**ch, "change_type": "deprecation", "deadline": "2027-03-01",
+                 "evidence": "Model v2 will be retired on 2027-03-01."},
+            ]
+        if "LIE" in item["title"]:
+            # 근거는 원문에 있지만 주장을 뒷받침하지 않음 (리뷰 v1.1 3-1)
+            ch.update(change_type="security", breaking=True, deadline="2027-03-01",
+                      evidence="The model is available.")
+        return AnalysisResult(doc, 1000, 200, "tool_use")
 
 
 NOW = datetime.now(timezone.utc)
@@ -81,13 +101,13 @@ def env(settings, monkeypatch):
     feeds = {"vendor": [], "hn": []}
     seen_since = {}
 
-    def fake_rss(src, st, since, ua):
+    def fake_rss(src, st, since, ua, resolve_dns=True):
         seen_since[src["id"]] = since
         if isinstance(feeds[src["id"]], Exception):
             raise feeds[src["id"]]
         return feeds[src["id"]], {"etag": "e1"}
 
-    def fake_hn(src, since, ua, mp):
+    def fake_hn(src, since, ua, mp, resolve_dns=True):
         seen_since[src["id"]] = since
         return feeds[src["id"]]
 
@@ -108,6 +128,10 @@ def analyzed(p):
     return p.db.items_by_status("analyzed")
 
 
+def events(p, item_id):
+    return p.db.events_of(item_id)
+
+
 # ------------------------------------------------------------------ 기본 흐름
 def test_first_run_baseline_then_change_is_urgent(env):
     p, feeds, fetcher, analyzer = env
@@ -125,7 +149,8 @@ def test_first_run_baseline_then_change_is_urgent(env):
     assert r2["changes"] == 1
     change = [i for i in analyzed(p) if i["kind"] == "change"][0]
     assert change["importance"] == 5 and change["alert"] == "urgent" and change["notify"] == 1
-    assert json.loads(change["checks_json"])["verified"] is True
+    ev = events(p, change["id"])[0]
+    assert ev["alert"] == "urgent" and json.loads(ev["checks_json"])["verified"] is True
 
 
 def test_rerun_without_change_creates_nothing(env):
@@ -269,11 +294,12 @@ def test_transient_error_is_retried_later(env):
     it = p.db.items_by_status("retry")[0]
     assert it["retry_count"] == 1 and it["next_retry_at"]
 
-    p.run()  # 아직 재시도 시각 전
-    assert p.db.items_by_status("retry")
+    assert not p.is_due() and not p.db.items_to_analyze()   # 아직 재시도 시각 전
     p.db.update_item(it["id"], next_retry_at=iso(utcnow() - timedelta(minutes=1)))
-    p.run()
-    assert p.db.get_item(it["id"])["status"] == "analyzed"
+    assert p.has_due_work()                                    # 수집 시점이 아니어도 할 일 있음
+    r = p.run("maintenance")                                   # 리뷰 v1.1 4-1: 12시간 기다리지 않음
+    assert r["kind"] == "maintenance" and p.db.get_item(it["id"])["status"] == "analyzed"
+    assert not p.is_due()   # maintenance 는 수집 주기에 영향 없음
 
 
 def test_gives_up_after_max_retries(env):
@@ -281,10 +307,11 @@ def test_gives_up_after_max_retries(env):
     fetcher.pages[PRICING] = page("<p>x</p>")
     feeds["vendor"] = [item("vendor", "Vendor agents update", "https://vendor.example/a")]
     analyzer.fail_next = [Transient("x")] * 3
-    for _ in range(3):
-        p.run()
+    p.run()
+    for _ in range(2):
         for r in p.db.items_by_status("retry"):
             p.db.update_item(r["id"], next_retry_at=iso(utcnow() - timedelta(minutes=1)))
+        p.run("maintenance")
     it = p.db.items_by_status("error")[0]
     assert it["retry_count"] == 3 and "Transient" in it["last_error"]
 
@@ -299,6 +326,7 @@ def test_invalid_or_truncated_output_is_billed_and_retried(env, bad):
     assert p.db.items_by_status("retry")
     usage = p.db._all("SELECT * FROM llm_usage")
     assert usage[0]["status"] == "invalid_output" and usage[0]["cost_usd"] > 0
+    assert usage[0]["input_tokens"] == 900  # 예약 행이 실제 값으로 정산됨
 
 
 # ------------------------------------------------------------------ 리뷰 2-6: 비용
@@ -371,3 +399,144 @@ def test_watch_failure_alerts_after_three(env):
     for _ in range(3):
         r = p.run()
     assert any("failed 3 times" in w for w in r["warnings"])
+
+
+# ------------------------------------------------------------------ v1.2
+def test_multi_change_document_creates_separate_events(env):
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", "Vendor MULTI update for developers",
+                            "https://vendor.example/multi",
+                            content="Vendor MULTI update. Model v4 launches today. "
+                                    "Model v2 will be retired on 2027-03-01.")]
+    p.run()
+    doc = analyzed(p)[0]
+    evs = events(p, doc["id"])
+    assert [e["change_type"] for e in evs] == ["new_model", "deprecation"]
+    assert evs[1]["importance"] == 5 and evs[1]["alert"] == "urgent"
+    assert evs[0]["importance"] == 4 and evs[0]["alert"] == "normal"
+    assert doc["importance"] == 5 and doc["alert"] == "urgent"
+
+
+def test_evidence_present_but_not_supporting_is_review(env):
+    """리뷰 v1.1 3-1: 근거 문장은 원문에 있지만 보안·breaking·마감일을 뒷받침하지 않음"""
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", "Vendor LIE notice", "https://vendor.example/lie",
+                            content="The model is available. Blog published 2027-03-01.")]
+    p.run()
+    ev = events(p, analyzed(p)[0]["id"])[0]
+    c = json.loads(ev["checks_json"])
+    assert c["evidence_ok"] and not c["claims_ok"] and c["deadline_ok"] is False
+    assert ev["alert"] == "review"
+
+
+def test_retracted_deprecation_is_not_verified(env):
+    """리뷰 v1.1 3-2: 삭제된 지원 종료 문장을 근거로 쓰면 검증 실패해야 함"""
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = page("<p>Model v2 will be retired on 2027-03-01.</p>")
+    p.run()
+    fetcher.pages[PRICING] = page("<p>Model v2 will remain available.</p>")
+    p.run()
+    change = [i for i in analyzed(p) if i["kind"] == "change"][0]
+    ev = events(p, change["id"])[0]
+    assert ev["change_type"] == "deprecation"          # 가짜 LLM 이 틀리게 추출해도
+    assert json.loads(ev["checks_json"])["evidence_ok"] is False
+    assert ev["alert"] == "review"                     # 긴급 알림은 나가지 않음
+    assert ev["importance"] == 4                       # 미검증 마감일은 점수에 반영 안 됨
+
+
+def test_call_limit_counts_failed_attempts(env):
+    """리뷰 v1.1 3-3: 실패한 호출도 실행당 한도에 포함"""
+    p, feeds, fetcher, analyzer = env
+    p.s.max_llm_calls_per_run = 1
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", f"Vendor agents post {n}", f"https://vendor.example/{n}")
+                       for n in range(3)]
+    analyzer.fail_next = [Transient("timeout")] * 3
+    r = p.run()
+    assert analyzer.calls == 1 and r["llm_attempts"] == 1
+
+
+def test_reservation_survives_crash_mid_call(env):
+    """리뷰 v1.1 3-4: 응답 전에 프로세스가 죽어도 예약 비용은 예산에 남는다"""
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", "Vendor agents update", "https://vendor.example/a")]
+    analyzer.fail_next = [KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        p.run()
+    rows = p.db._all("SELECT * FROM llm_usage")
+    assert rows[0]["status"] == "reserved" and rows[0]["cost_usd"] > 0
+    assert p.db.month_cost() == rows[0]["cost_usd"]
+
+
+def test_article_fetch_resumes_after_crash(env, monkeypatch):
+    """리뷰 v1.1 4-4: 원문 수집 전에 죽어도 다음 실행에서 원문을 받는다"""
+    p, feeds, fetcher, analyzer = env
+    p.taxonomy  # noqa
+    src_cfg = {"fetch_full": True}
+    import app.pipeline as plmod
+    real = plmod.load_sources
+    monkeypatch.setattr(plmod, "load_sources", lambda d: [
+        {**s, **src_cfg} if s["id"] == "vendor" else s for s in real(d)])
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    url = "https://vendor.example/full"
+    feeds["vendor"] = [item("vendor", "Vendor agents deep dive", url, content="short summary")]
+    real_fetch = fetcher.fetch
+    monkeypatch.setattr(fetcher, "fetch", lambda reqs, d: (_ for _ in ()).throw(
+        RuntimeError("killed before crawl")))
+    p.run()
+    it = p.db.items_by_status("new")[0]
+    assert it["fetch_status"] == "pending" and not p.db.items_to_analyze()  # 원문 대기 중엔 분석 안 함
+    monkeypatch.setattr(fetcher, "fetch", real_fetch)
+    fetcher.pages[url] = page("<p>Full article body about agents and tools for developers.</p>")
+    p.run("maintenance")
+    it = p.db.get_item(it["id"])
+    assert it["fetch_status"] == "done" and "Full article body" in it["content"]
+    assert it["status"] == "analyzed"
+
+
+def test_short_snapshot_counts_as_failed_source(env):
+    """리뷰 v1.1 4-2"""
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = "<html><body><p>Loading…</p></body></html>"
+    for _ in range(3):
+        r = p.run()
+    assert any(f["source_id"] == "pricing" for f in r["failed_sources"])
+    assert any("pricing failed 3 times" in w for w in r["warnings"])
+
+
+def test_redirect_outside_allowed_domain_is_rejected(env, monkeypatch):
+    p, feeds, fetcher, analyzer = env
+    real = fetcher.fetch
+
+    def redirected(reqs, d):
+        out = real(reqs, d)
+        for o in out:
+            if o["purpose"] == "watch":
+                o.update(ok=True, html=page("<p>other site</p>"),
+                         final_url="https://elsewhere.example/pricing")
+        return out
+    monkeypatch.setattr(fetcher, "fetch", redirected)
+    r = p.run()
+    assert any("redirected outside" in f["error"] for f in r["failed_sources"])
+    assert p.db.last_snapshot("pricing") is None
+
+
+def test_superseded_events_are_resynced(env):
+    """리뷰 v1.1 4-3: 대표 항목이 바뀌면 기존 사건 행도 '중복'으로 갱신 대상"""
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["hn"] = [item("hn", "Vendor launches AI Model v3 for developers today",
+                        "https://news.example/v3", hn_points=500)]
+    p.run()
+    hn_id = analyzed(p)[0]["id"]
+    p.db.mark_events_synced([e["id"] for e in p.db.unsynced_events()])
+    feeds["hn"] = []
+    feeds["vendor"] = [item("vendor", "Vendor launches AI Model v3 for developers",
+                            "https://vendor.example/blog/v3")]
+    p.run()
+    pending = p.db.unsynced_events()
+    old = [e for e in pending if e["item_id"] == hn_id]
+    assert old and old[0]["state"] == "superseded" and old[0]["superseded_by"] != hn_id

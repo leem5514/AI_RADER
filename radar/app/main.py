@@ -7,6 +7,11 @@ v1.1
   (브라우저의 단순 POST 로 localhost 를 찌르는 요청은 커스텀 헤더를 붙일 수 없어 막힌다)
 - 강제 실행은 MIN_FORCE_INTERVAL_MINUTES 안에 반복할 수 없음
 - /health = 프로세스 생존, /ready = 실제로 일할 수 있는 상태인지
+
+v1.2
+- only_if_due 호출 시 수집 시점이 아니어도 대기 작업(재시도·원문 수집·미동기화)이 있으면
+  maintenance 실행 → 재시도가 실제로 30분/60분 간격으로 돈다
+- /ready 는 준비되지 않았으면 HTTP 503
 """
 
 import hmac
@@ -18,6 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 
 from .config import get_settings
 from .db import parse_iso
@@ -82,16 +88,20 @@ def ready():
                             if r["consecutive_failures"] >= 3],
     }
     ok = checks["db"] and checks["anthropic_key"] and checks["api_token"]
-    return {"ready": ok, "checks": checks, "pipeline": pipeline}
+    return JSONResponse({"ready": ok, "checks": checks, "pipeline": pipeline},
+                        status_code=200 if ok else 503)
 
 
 @app.post("/run", dependencies=[Depends(require_token)])
 def run(background: BackgroundTasks, only_if_due: bool = False):
     p = get_pipeline()
+    kind = "full"
     if only_if_due and not p.is_due():
-        last = p.db.last_success_run()
-        return {"status": "skipped", "reason": "not_due",
-                "last_success_at": last["finished_at"] if last else None}
+        if not p.has_due_work():
+            last = p.db.last_success_run()
+            return {"status": "skipped", "reason": "not_due",
+                    "last_success_at": last["finished_at"] if last else None}
+        kind = "maintenance"
     if not only_if_due:
         latest = p.db.latest_run()
         if latest and latest.get("started_at"):
@@ -103,12 +113,12 @@ def run(background: BackgroundTasks, only_if_due: bool = False):
 
     def task():
         try:
-            p.run()
+            p.run(kind)
         finally:
             _run_lock.release()
 
     background.add_task(task)
-    return {"status": "started"}
+    return {"status": "started", "kind": kind}
 
 
 @app.get("/runs/latest")

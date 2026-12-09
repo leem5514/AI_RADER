@@ -1,21 +1,29 @@
-"""공식 API 수집: Hugging Face Daily Papers, Hacker News(Algolia)."""
+"""공식 API 수집: Hugging Face Daily Papers, Hacker News(Algolia).
 
+v1.2: app.http.safe_get 경유 (허용 도메인·공개 IP·크기 제한·리다이렉트 검사)
+"""
+
+import json
 from datetime import datetime, timedelta, timezone
 
-import httpx
-
+from ..http import FetchError, safe_get
 from ..models import RawItem
+from ..netsafe import host_of
 from . import CollectError
 
 
-def _get_json(url: str, user_agent: str, params: dict | None = None):
+def _get_json(url: str, user_agent: str, params: dict | None = None, resolve_dns: bool = True):
     try:
-        r = httpx.get(url, params=params, headers={"User-Agent": user_agent},
-                      timeout=30, follow_redirects=True)
-        r.raise_for_status()
-        return r.json()
-    except httpx.HTTPError as e:
-        raise CollectError(repr(e)) from e
+        r = safe_get(url, allowed_domains=[host_of(url)], user_agent=user_agent, params=params,
+                     resolve_dns=resolve_dns)
+    except FetchError as e:
+        raise CollectError(str(e)) from e
+    if r.status >= 400:
+        raise CollectError(f"HTTP {r.status}")
+    try:
+        return json.loads(r.body)
+    except ValueError as e:
+        raise CollectError(f"invalid JSON: {e}") from e
 
 
 def _parse_time(s: str | None) -> datetime | None:
@@ -28,9 +36,9 @@ def _parse_time(s: str | None) -> datetime | None:
 
 
 def collect_hf_papers(source: dict, since: datetime, user_agent: str,
-                      top_n: int) -> list[RawItem]:
+                      top_n: int, resolve_dns: bool = True) -> list[RawItem]:
     """추천수(upvotes) 상위 N개만. arXiv 를 직접 긁지 않는 이유: 하루 수백 편."""
-    data = _get_json(source["url"], user_agent)
+    data = _get_json(source["url"], user_agent, resolve_dns=resolve_dns)
     if not isinstance(data, list):
         raise CollectError("unexpected response shape")
 
@@ -57,7 +65,7 @@ def collect_hf_papers(source: dict, since: datetime, user_agent: str,
 
 
 def collect_hn(source: dict, since: datetime, user_agent: str,
-               min_points: int) -> list[RawItem]:
+               min_points: int, resolve_dns: bool = True) -> list[RawItem]:
     """
     올라온 직후엔 점수가 낮으므로 lookback_hours(기본 48h)만큼 넓게 보고,
     이미 저장된 글은 id 중복으로 걸러진다.
@@ -68,7 +76,7 @@ def collect_hn(source: dict, since: datetime, user_agent: str,
         "tags": "story",
         "numericFilters": f"created_at_i>{int(window_start.timestamp())},points>={min_points}",
         "hitsPerPage": 200,
-    })
+    }, resolve_dns=resolve_dns)
     items = []
     for hit in data.get("hits", []):
         oid = hit.get("objectID")
