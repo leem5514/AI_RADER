@@ -14,7 +14,7 @@ v1.2
 
 import re
 from datetime import date
-from typing import Any, Literal
+from typing import get_args, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, create_model, \
     field_validator
@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, 
 __all__ = ["OutputInvalid", "build_validator", "validate_facts", "verify_change",
            "injection_suspect", "parse_deadline", "date_in_text"]
 
-MAX_CHANGES = 5
+MAX_CHANGES = 3  # v1.3: 의미 있는 변경만, 최대 3개
 
 
 class OutputInvalid(Exception):
@@ -116,14 +116,26 @@ def build_validator(taxonomy: dict[str, Any]) -> type[BaseModel]:
     )
 
 
+def _coerce_layers(raw: dict[str, Any], model: type[BaseModel]) -> dict[str, Any]:
+    """v1.3.3: 목록에 없는 레이어를 내면 문서 전체를 버리지 말고 other/none 으로 낮춘다"""
+    if not isinstance(raw, dict):
+        return raw
+    raw = dict(raw)
+    for key, fallback in (("layer_primary", "other"), ("layer_secondary", "none")):
+        field = model.model_fields.get(key)
+        allowed = get_args(field.annotation) if field else ()
+        if allowed and key in raw and raw[key] not in allowed:
+            raw[key] = fallback if fallback in allowed else allowed[-1]
+    return raw
+
+
 def validate_facts(raw: dict[str, Any], model: type[BaseModel]) -> dict[str, Any]:
+    raw = _coerce_layers(raw, model)
     try:
         doc = model.model_validate(raw).model_dump()
     except ValidationError as e:
         raise OutputInvalid(str(e)[:500]) from e
-    if doc["is_ai_related"] and not doc["changes"]:
-        raise OutputInvalid("AI-related document must contain at least one change")
-    return doc
+    return doc  # v1.3: 사소한 변경뿐이면 changes 가 비어도 정상 (상태 minor)
 
 
 # ---------------------------------------------------------------- 사실 검증
@@ -156,13 +168,19 @@ def date_in_text(d: date, text: str) -> bool:
 
 # 주장 ↔ 근거 대조용 표현 (영어 원문 기준 + 한국어 일부)
 _CLAIM_PATTERNS = {
-    "breaking": r"breaking|incompatib|no longer|will be removed|removed|deprecat|must (migrate|update)"
+    # v1.3: 🚨 는 transformers 등이 breaking change 표시로 쓰는 공식 표기
+    "breaking": r"🚨|\[breaking\]|breaking|incompatib|no longer|will be removed|removed|deprecat"
+                r"|must (migrate|update)"
                 r"|migration (is )?required|discontinu|sunset|retire|end[- ]of[- ]life|\beol\b"
                 r"|shut(ting)? down|호환|중단|종료|제거",
+    # v1.3.1: 이미 제거됨(removed/removal)도 지원 종료의 근거
     "deprecation": r"deprecat|retire|sunset|discontinu|end[- ]of[- ]life|\beol\b|shut(ting)? down"
+                   r"|remov"
                    r"|no longer (be )?(available|supported)|will be removed|지원 (중단|종료)|종료|폐기",
-    "security": r"security|vulnerab|\bcve-|exploit|patch(ed)? .*(issue|flaw)|malicious|leak"
-                r"|보안|취약",
+    # v1.3: 자사 제품 취약점 + 패치·업데이트 안내만. CVE 번호, 또는 보안 표현과 조치 표현이 함께 있어야 함
+    "security": r"\bcve-\d"
+                r"|(?=.*(vulnerab|security|exploit|보안|취약))"
+                r"(?=.*(fix|patch|upgrad|updat|resolv|address|mitigat|수정|패치|업데이트))",
     "pricing": r"\$|usd|price|pricing|cost|per (million|1m|mtok)|/ ?mtok|요금|가격|무료|free",
 }
 

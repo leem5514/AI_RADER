@@ -17,6 +17,18 @@ v1.2
 - 호출 시도 단위로 한도 계산, 호출 전 비용 예약 후 정산
 - 리다이렉트로 허용 도메인 밖에 도착한 응답은 출처 신뢰를 잃으므로 버림
 - 짧은(렌더링 실패 의심) 스냅샷도 실행의 실패 소스로 집계
+
+v1.3 (실제 실행 결과 반영)
+- 점수 규칙이 출처 성격(channel)을 본다: 라이브러리 릴리스의 일반 기능 추가는 알림 없음
+- 오픈소스 릴리스의 이동 태그(stable, beta, v2)와 프리릴리스(rc, dev) 건너뛰기
+- 같은 출처·같은 근거 문장의 변경이 여러 릴리스에 반복되면(백포트) 두 번째부터 duplicate
+- 의미 있는 변경이 없는 문서는 minor (사건 0개)
+- 검증용 원문에 제목 포함 (제목을 근거로 쓴 경우)
+
+v1.3.1
+- 중복 사건 판정에 유사도 비교 추가 (백포트마다 앞부분 표기가 조금 다른 경우)
+- 논문(research 채널)은 사건 1개
+- 원문 수집 실패 이유를 items.last_error 에 기록
 """
 
 import json
@@ -31,7 +43,7 @@ from rapidfuzz import fuzz
 from .collect.apis import collect_hf_papers, collect_hn
 from .collect.feeds import collect_rss
 from .collect.fetcher import Fetcher, ScrapyFetcher, cleanup_runs
-from .config import Settings, load_sources, load_yaml
+from .config import Settings, channel_of, load_sources, load_yaml
 from .db import DB, MAX_FETCH_ATTEMPTS, iso, parse_iso
 from .diff import compute_diff, content_hash, normalize_lines
 from .llm import (AnalysisResult, Analyzer, BudgetExceeded, BudgetGuard, ClaudeAnalyzer,
@@ -55,6 +67,39 @@ MAX_RETRIES = 3
 RETRY_BASE_MINUTES = 30
 ALERT_RANK = {"urgent": 3, "normal": 2, "review": 1, "none": 0}
 _NON_WORD = re.compile(r"[^\w\s]")
+_VERSION_TOKEN = re.compile(
+    r"\d+(?:\.\d+)+(?P<pre>[-.]?(?:rc|a|b|alpha|beta|dev|pre|preview|nightly)\.?\d*)?\b",
+    re.IGNORECASE)
+
+
+def skip_release(src: dict, title: str) -> bool:
+    """oss_release: 버전 번호 없는 이동 태그(stable, beta, v2)와 프리릴리스(rc, dev, b1) 건너뛰기"""
+    if channel_of(src) != "oss_release":
+        return False
+    m = _VERSION_TOKEN.search(title)
+    if not m:
+        return True
+    return bool(m.group("pre")) and not src.get("include_prereleases")
+
+
+DUP_SIMILARITY = 92      # 정규화한 근거 문장 유사도 (0~100)
+DUP_MIN_TOKENS = 6       # 너무 짧은 문장은 유사도 비교하지 않음 ("add retries" 같은 오탐 방지)
+
+
+def normalize_evidence(evidence: str) -> str:
+    """백포트 릴리스마다 다른 PR 번호·커밋 해시·작성자·링크·머리 표기를 지운 문장"""
+    t = evidence.lower()
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)     # [텍스트](url) → 텍스트
+    t = re.sub(r"https?://\S+", " ", t)
+    t = re.sub(r"\bby @[\w-]+|@[\w-]+", " ", t)
+    t = re.sub(r"#\d+", " ", t)
+    t = re.sub(r"\b[0-9a-f]{7,40}\b", " ", t)               # 커밋 해시
+    t = re.sub(r"[^\w가-힣]+", " ", t)
+    return " ".join(t.split())
+
+
+def event_fingerprint(source_id: str, evidence: str) -> str:
+    return make_id(source_id, "fp", normalize_evidence(evidence))
 
 
 def _norm_title(t: str) -> str:
@@ -80,6 +125,7 @@ class Pipeline:
         self._sheets = sheets
         self.resolve_dns = resolve_dns
         self.run_id: int | None = None
+        self._src_by_id: dict[str, dict] = {}
 
     # ------------------------------------------------------------------ 스케줄
     def is_due(self) -> bool:
@@ -104,7 +150,7 @@ class Pipeline:
 
         try:
             sources = load_sources(self.s.config_dir)
-            by_id = {s["id"]: s for s in sources}
+            by_id = self._src_by_id = {s["id"]: s for s in sources}
             unverified = [s["id"] for s in sources if not s.get("verified")]
             if kind == "full" and unverified:
                 warnings.append(f"{len(unverified)} sources not verified yet "
@@ -176,8 +222,8 @@ class Pipeline:
                 output_tokens=guard.output_tokens if guard else 0,
                 cost_usd=round(guard.cost, 6) if guard else 0,
             )
-        counts = {k: stats[k] for k in ("collected", "new_items", "changes", "analyzed",
-                                        "analysis_failed", "synced")}
+        counts = {k: stats[k] for k in ("collected", "skipped_releases", "new_items", "changes",
+                                        "analyzed", "analysis_failed", "synced")}
         summary = {"run_id": run_id, "kind": kind, "status": status, **counts,
                    "failed_sources": failed, "warnings": warnings,
                    "llm_attempts": guard.attempts if guard else 0,
@@ -225,6 +271,9 @@ class Pipeline:
         except Exception as e:
             self._fail(src, repr(e), failed, warnings)
             return
+        kept = [r for r in raws if not skip_release(src, r.title)]
+        stats["skipped_releases"] += len(raws) - len(kept)
+        raws = kept
         try:
             with self.db.transaction():  # 전부 저장된 뒤에만 체크포인트 전진
                 for raw in raws:
@@ -356,13 +405,19 @@ class Pipeline:
         if not item:
             return
         ok = res.get("ok") and self._landed_in_allowed(src, res)
+        reason = None
         if res.get("ok") and not ok:
-            warnings.append(f"article redirected outside allowed domains: {res.get('final_url')}")
+            reason = f"redirected outside allowed domains: {res.get('final_url')}"
+            warnings.append(f"article {reason}")
+        elif not ok:
+            reason = f"HTTP {res.get('status')}: {res.get('error')}" if res.get("status") \
+                else str(res.get("error") or "fetch failed")
         if not ok:
             n = item["fetch_attempts"] + 1
-            # 실패가 쌓이면 피드 요약으로 분석 진행
+            # 실패가 쌓이면 피드 요약으로 분석 진행. 이유는 남겨서 원인 파악
             self.db.update_item(item["id"], fetch_attempts=n,
-                                fetch_status="failed" if n >= MAX_FETCH_ATTEMPTS else "pending")
+                                fetch_status="failed" if n >= MAX_FETCH_ATTEMPTS else "pending",
+                                last_error=f"fetch #{n}: {reason}"[:500])
             return
         text = extract_main(res["html"], res.get("final_url"), res.get("selector"))
         fields: dict[str, Any] = {"fetch_status": "done"}
@@ -493,31 +548,52 @@ class Pipeline:
                             next_retry_at=iso(nxt), last_error=err)
 
     def _score_and_save(self, item: dict, doc: dict) -> None:
-        verify_text = item.get("verify_text") or item["content"]
+        if not doc["changes"]:  # 의미 있는 변경이 없는 문서 (사소한 수정만 있는 릴리스 등)
+            with self.db.transaction():
+                self.db.replace_events(item["id"], [])
+                self.db.update_item(item["id"], status="minor", importance=1, alert="none",
+                                    notify=0, last_error=None, synced=0,
+                                    analysis_json=json.dumps(doc, ensure_ascii=False))
+            return
+        # 제목도 출처가 쓴 원문이므로 검증 대상에 포함
+        verify_text = item["title"] + "\n" + (item.get("verify_text") or item["content"])
         suspect = injection_suspect(item["title"], item["content"])
         src_stats = self.db.source_stats(item["id"])
+        src = self._src_by_id.get(item["source_id"]) or {"id": item["source_id"],
+                                                         "tier": item["tier"]}
+        channel = channel_of(src)
         layer = doc.get("layer_primary", "other")
+        changes = doc["changes"][:1] if channel == "research" else doc["changes"]  # 논문은 1개
         events = []
-        for i, ch in enumerate(doc["changes"]):
+        for i, ch in enumerate(changes):
             checks = verify_change(ch, verify_text)
             checks["injection_suspect"] = suspect
             fields = build_fields({**ch, "layer_primary": layer}, item["tier"],
-                                  src_stats["coverage"], src_stats["hn_points"], checks)
+                                  src_stats["coverage"], src_stats["hn_points"], checks, channel)
             importance, applied = compute_importance(fields, self.rules)
             relevance = compute_relevance(importance, layer, self.taxonomy)
-            events.append({
+            fp_text = normalize_evidence(ch["evidence"])
+            fp = make_id(item["source_id"], "fp", fp_text)
+            ev = {
                 "id": make_id(item["id"], "event", str(i)), "item_id": item["id"], "idx": i,
                 "change_type": ch["change_type"], "breaking": int(ch["breaking"]),
                 "deadline": ch["deadline"], "price_direction": ch["price_direction"],
                 "summary_ko": ch["summary_ko"], "evidence": ch["evidence"],
                 "checks_json": json.dumps(checks, ensure_ascii=False),
                 "importance": importance, "applied_rules": ",".join(applied),
-                "relevance": relevance,
+                "relevance": relevance, "fingerprint": fp, "fp_text": fp_text,
                 "alert": alert_level(importance, relevance, item["tier"], checks, self.taxonomy),
-            })
+            }
+            dup = (self.db.find_event_by_fingerprint(fp, exclude_item=item["id"])
+                   or self._similar_event(item, fp_text))
+            if dup:  # 다른 릴리스에 이미 나온 같은 변경 (백포트 등) → 알림 없음
+                ev.update(state="duplicate", superseded_by=dup["id"], alert="none",
+                          applied_rules=ev["applied_rules"] + ",D_duplicate_event")
+            events.append(ev)
+        active = [e for e in events if e.get("state", "active") == "active"] or events
         with self.db.transaction():
             self.db.replace_events(item["id"], events)
-            top = max(events, key=lambda e: (e["importance"], ALERT_RANK[e["alert"]]))
+            top = max(active, key=lambda e: (e["importance"], ALERT_RANK[e["alert"]]))
             self.db.update_item(
                 item["id"], status="analyzed",
                 analysis_json=json.dumps(doc, ensure_ascii=False),
@@ -527,6 +603,18 @@ class Pipeline:
                 checks_json=top["checks_json"], coverage=src_stats["coverage"],
                 synced=0, last_error=None,
             )
+
+    def _similar_event(self, item: dict, fp_text: str) -> dict | None:
+        """같은 출처에서 거의 같은 문장의 사건 (백포트 표기 차이). 짧은 문장은 비교 안 함"""
+        if len(fp_text.split()) < DUP_MIN_TOKENS:
+            return None
+        for cand in self.db.recent_event_texts(item["source_id"], item["id"]):
+            other = cand["fp_text"]
+            if len(other.split()) < DUP_MIN_TOKENS:
+                continue
+            if fuzz.token_set_ratio(fp_text, other) >= DUP_SIMILARITY:
+                return cand
+        return None
 
     def _rescore(self, item: dict) -> None:
         doc = json.loads(item["analysis_json"] or "{}")

@@ -110,10 +110,9 @@ def test_validator_rejects_bad_output():
                        {"deadline": "20270301"}, {"breaking": "true"}, {"evidence": ""}):
         with pytest.raises(OutputInvalid):
             validate_facts({**good, "changes": [{**change, **bad_change}]}, model)
+    assert validate_facts({**good, "changes": []}, model)["changes"] == []  # v1.3: 사소한 변경뿐 = 0개 허용
     with pytest.raises(OutputInvalid):
-        validate_facts({**good, "changes": []}, model)            # AI 관련인데 사건 0개
-    with pytest.raises(OutputInvalid):
-        validate_facts({**good, "changes": [change] * 6}, model)  # 최대 5개
+        validate_facts({**good, "changes": [change] * 4}, model)  # v1.3: 최대 3개
 
 
 def test_one_long_added_line_does_not_hide_the_rest():
@@ -266,3 +265,20 @@ def test_ready_reports_state(client):
     body = r.json()
     assert body["checks"]["db"] is True and body["checks"]["anthropic_key"] is False
     assert body["ready"] is False and body["pipeline"]["overdue"] is True
+
+
+def test_not_modified_304_is_not_a_redirect_loop():
+    """v1.3.3: 조건부 요청의 304 를 리다이렉트로 오인해 'too many redirects' 가 나던 버그"""
+    import httpx
+    from datetime import datetime, timedelta, timezone
+    from app.collect.feeds import collect_rss
+    calls = []
+
+    def not_modified():
+        calls.append(1)
+        return httpx.Response(304, headers={"etag": "e9"})
+    t = _transport({"https://github.com/o/r/releases.atom": not_modified})
+    items, st = collect_rss({"id": "gh", "url": "https://github.com/o/r/releases.atom"},
+                            {"etag": "e9"}, datetime.now(timezone.utc) - timedelta(days=3), "t",
+                            resolve_dns=False, transport=t)
+    assert items == [] and st["etag"] == "e9" and len(calls) == 1

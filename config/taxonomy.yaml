@@ -33,7 +33,7 @@ layers:
 change_types:
   deprecation: 기능·모델·API 지원 종료 또는 종료 예정 공지
   pricing: 가격·요금제·한도 변경
-  security: 보안 취약점, 보안 패치, 사고
+  security: 이 출처 자신의 제품·라이브러리·API 의 취약점과 그 패치·업데이트 안내 (사용자가 업데이트·조치해야 하는 경우만). 다른 회사 제품의 취약점 연구나 일반 보안 뉴스는 research 또는 other, 보안 도구 출시는 release
   new_model: 새 모델 출시 (정식/프리뷰)
   api_change: API·SDK 동작이나 스펙 변경, 새 API 기능
   release: 소프트웨어·도구 버전 릴리스

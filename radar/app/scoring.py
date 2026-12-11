@@ -27,16 +27,25 @@ def match(cond: dict[str, Any], fields: dict[str, Any]) -> bool:
 
 
 def build_fields(facts: dict[str, Any], tier: str, coverage: int, hn_points: int,
-                 checks: dict[str, Any]) -> dict[str, Any]:
+                 checks: dict[str, Any], channel: str = "vendor_blog") -> dict[str, Any]:
     """
     LLM 추출 사실 + 코드가 계산한 맥락.
     - official: LLM 이 아니라 '이 항목 본문'의 출처 등급으로 결정 (병합으로 승격되지 않음)
     - has_deadline: 원문에서 날짜 전체가 확인된 경우만
     """
+    # v1.3: 근거가 뒷받침하지 않는 주장은 점수에 쓰지 않는다 (미검증 마감일과 같은 원칙)
+    #   예) 다른 회사 취약점 연구 글을 security 로 뽑음 → 근거에 패치·업데이트가 없음 → other 로 채점
+    unsupported = set(checks.get("unsupported_claims", []))
+    facts = {**facts}
+    if "breaking" in unsupported:
+        facts["breaking"] = False
+    if facts.get("change_type") in unsupported:
+        facts["change_type"] = "other"
     return {
         **facts,
         "official": tier == "T1",
         "tier": tier,
+        "channel": channel,
         "coverage": coverage,
         # 마감일은 근거 문장 안에 있고, 그 근거가 현재 원문에서 확인될 때만 유효
         "has_deadline": bool(facts.get("deadline")) and checks.get("deadline_ok", False)

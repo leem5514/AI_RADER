@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS events (
     applied_rules   TEXT,
     relevance       REAL,
     alert           TEXT,                    -- urgent | normal | review | none
-    state           TEXT NOT NULL DEFAULT 'active',  -- active | superseded
+    state           TEXT NOT NULL DEFAULT 'active',  -- active | superseded | duplicate
     superseded_by   TEXT,
     synced          INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL
@@ -148,6 +148,8 @@ ITEM_MIGRATIONS = {
     "fetch_attempts": "INTEGER NOT NULL DEFAULT 0",
 }
 RUN_MIGRATIONS = {"kind": "TEXT NOT NULL DEFAULT 'full'"}
+EVENT_MIGRATIONS = {"fingerprint": "TEXT",   # v1.3: 같은 변경이 여러 릴리스에 반복될 때 한 번만
+                    "fp_text": "TEXT"}       # v1.3.1: 유사도 비교용 정규화 근거 문장
 MAX_FETCH_ATTEMPTS = 3
 
 KEEP_SNAPSHOTS = 5
@@ -174,7 +176,8 @@ class DB:
             self._migrate()
 
     def _migrate(self) -> None:
-        for table, cols in (("items", ITEM_MIGRATIONS), ("runs", RUN_MIGRATIONS)):
+        for table, cols in (("items", ITEM_MIGRATIONS), ("runs", RUN_MIGRATIONS),
+                            ("events", EVENT_MIGRATIONS)):
             have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             for col, ddl in cols.items():
                 if col not in have:
@@ -290,7 +293,10 @@ class DB:
         return self._all(
             "SELECT * FROM items WHERE (fetch_status IS NULL OR fetch_status != 'pending') AND ("
             "status IN ('new', 'pending_budget') OR (status = 'retry' AND next_retry_at <= ?)) "
-            "ORDER BY created_at LIMIT ?", (now, limit))
+            # 호출 상한에 걸려도 중요한 것부터: 페이지 변경 > T1 > T2 > T3, 같은 등급은 오래된 순
+            "ORDER BY CASE kind WHEN 'change' THEN 0 ELSE 1 END, "
+            "CASE tier WHEN 'T1' THEN 0 WHEN 'T2' THEN 1 ELSE 2 END, created_at LIMIT ?",
+            (now, limit))
 
     def pending_fetches(self, limit: int = 200) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM items WHERE fetch_status = 'pending' "
@@ -312,8 +318,9 @@ class DB:
                     self.update_event(old["id"], state="superseded", superseded_by=item_id,
                                       alert="none", synced=0)
             for e in events:
-                e = {**e, "created_at": e.get("created_at") or iso(utcnow()), "state": "active",
-                     "superseded_by": None, "synced": 0}
+                e = {**e, "created_at": e.get("created_at") or iso(utcnow()),
+                     "state": e.get("state", "active"), "superseded_by": e.get("superseded_by"),
+                     "synced": 0}
                 cols = ", ".join(e)
                 vals = ", ".join(f":{k}" for k in e)
                 updates = ", ".join(f"{k} = excluded.{k}" for k in e if k not in ("id", "created_at"))
@@ -326,6 +333,21 @@ class DB:
     def events_of(self, item_id: str, active_only: bool = True) -> list[dict[str, Any]]:
         cond = "AND state = 'active'" if active_only else ""
         return self._all(f"SELECT * FROM events WHERE item_id = ? {cond} ORDER BY idx", (item_id,))
+
+    def find_event_by_fingerprint(self, fingerprint: str, exclude_item: str,
+                                  days: int = 60) -> dict[str, Any] | None:
+        since = iso(utcnow() - timedelta(days=days))
+        return self._one(
+            "SELECT * FROM events WHERE fingerprint = ? AND item_id != ? AND state = 'active' "
+            "AND created_at >= ? ORDER BY created_at LIMIT 1", (fingerprint, exclude_item, since))
+
+    def recent_event_texts(self, source_id: str, exclude_item: str,
+                           days: int = 60) -> list[dict[str, Any]]:
+        since = iso(utcnow() - timedelta(days=days))
+        return self._all(
+            "SELECT e.id, e.fp_text FROM events e JOIN items i ON i.id = e.item_id "
+            "WHERE i.source_id = ? AND e.item_id != ? AND e.state = 'active' "
+            "AND e.fp_text IS NOT NULL AND e.created_at >= ?", (source_id, exclude_item, since))
 
     def supersede_item_events(self, item_id: str, by_item: str) -> None:
         self._exec("UPDATE events SET state = 'superseded', superseded_by = ?, alert = 'none', "

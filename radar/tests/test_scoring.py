@@ -128,3 +128,46 @@ def test_claims_need_supporting_evidence():
     r = verify_change(ch(change_type="pricing", evidence="Input price drops to $0.10 per MTok."),
                       "Input price drops to $0.10 per MTok.")
     assert r["claims_ok"]
+
+
+
+# ---------------------------------------------------------------- v1.3 보안 기준
+def test_security_research_news_is_not_security():
+    r = verify_change(ch(change_type="security",
+                         evidence="Recently, Adam Kues of Searchlight Cyber found a vulnerability "
+                                  "in Exchange Server."), "Recently, Adam Kues of Searchlight Cyber "
+                                                          "found a vulnerability in Exchange Server.")
+    assert "security" in r["unsupported_claims"]
+
+
+def test_own_product_patch_is_security(rules):
+    ev = "A vulnerability in the MCP server was fixed in 1.4.2 (CVE-2026-1234)."
+    c = verify_change(ch(change_type="security", evidence=ev), ev)
+    assert c["verified"]
+    s, applied = compute_importance(build_fields(facts(change_type="security"), "T1", 1, 0, c,
+                                                 "oss_release"), rules)
+    assert s == 5
+
+
+def test_unsupported_security_scored_as_other(rules):
+    c = {"evidence_ok": True, "claims_ok": False, "unsupported_claims": ["security"],
+         "verified": False}
+    s, applied = compute_importance(build_fields(facts(change_type="security"), "T1", 1, 0, c,
+                                                 "vendor_blog"), rules)
+    assert s == 2 and applied[0] == "R2_research_news"
+
+
+def test_channel_rules(rules):
+    v = {"evidence_ok": True, "verified": True}
+    def sc(channel, **kw):
+        return compute_importance(build_fields(facts(**kw), "T1", 1, 0, v, channel), rules)[0]
+    assert sc("vendor_blog", change_type="api_change") == 4
+    assert sc("oss_release", change_type="api_change") == 3
+    assert sc("oss_release", change_type="api_change", breaking=True) == 4
+    assert sc("vendor_docs", change_type="api_change", breaking=True) == 5
+
+
+
+def test_removed_counts_as_deprecation_evidence():
+    ev = "**Breaking changes and removals**: Mamba1 models and kernels removed."
+    assert verify_change(ch(change_type="deprecation", evidence=ev), ev)["claims_ok"]

@@ -18,6 +18,7 @@ import traceback
 from collections import Counter
 from datetime import datetime
 
+from .. import VERSION
 from ..config import get_settings, load_sources
 from ..db import DB
 from ..pipeline import Pipeline
@@ -79,7 +80,7 @@ def main() -> int:
         (r["fetch_status"] or "n/a") for r in db._all("SELECT fetch_status FROM items")))
     events = db._all(
         "SELECT e.*, i.source_id, i.title, i.tier, i.kind FROM events e "
-        "JOIN items i ON i.id = e.item_id WHERE e.state = 'active' "
+        "JOIN items i ON i.id = e.item_id WHERE e.state IN ('active', 'duplicate') "
         "ORDER BY e.importance DESC, e.alert")
     report["events"] = events
     usage = db._all("SELECT status, COUNT(*) n, SUM(input_tokens) tin, SUM(output_tokens) tout, "
@@ -88,9 +89,16 @@ def main() -> int:
     report["failed_items"] = db._all(
         "SELECT id, source_id, title, status, retry_count, last_error FROM items "
         "WHERE status IN ('retry', 'error')")
+    report["fetch_problems"] = db._all(
+        "SELECT source_id, title, url, fetch_status, fetch_attempts, last_error FROM items "
+        "WHERE fetch_status IN ('pending', 'failed') ORDER BY fetch_attempts DESC LIMIT 20")
+    report["page_changes"] = db._all(
+        "SELECT source_id, title, status, created_at, length(content) chars FROM items "
+        "WHERE kind = 'change' ORDER BY created_at DESC LIMIT 20")
     report["snapshots"] = db._all("SELECT source_id, COUNT(*) n, MAX(length(content)) chars "
                                   "FROM snapshots GROUP BY source_id")
 
+    report["events"] = events = [e for e in events if e["state"] == "active"]
     checks = [json.loads(e["checks_json"]) for e in events]
     verified = sum(1 for c in checks if c.get("verified"))
     unsupported = Counter(x for c in checks for x in c.get("unsupported_claims", []))
@@ -101,6 +109,10 @@ def main() -> int:
         "unsupported_claims": dict(unsupported),
         "injection_suspect": sum(1 for c in checks if c.get("injection_suspect")),
         "alerts": dict(Counter(e["alert"] for e in events)),
+        "duplicate_events": db._one("SELECT COUNT(*) n FROM events WHERE state = 'duplicate'")["n"],
+        # Discord 알림은 문서 단위(문서 하나에 사건 여러 개면 한 메시지)
+        "notify_docs": db._one("SELECT COUNT(*) n FROM items WHERE notify = 1")["n"],
+        "urgent_docs": db._one("SELECT COUNT(*) n FROM items WHERE alert = 'urgent'")["n"],
     }
 
     (smoke_dir / "report.json").write_text(
@@ -112,14 +124,15 @@ def main() -> int:
 
 def render_md(r: dict, names: dict) -> str:
     L = [f"# AI Change Radar 스모크 테스트 보고서",
-         f"- 실행: {r['started_at']} · 모델 `{r['model']}` · 예산 ${r['budget_usd']} · "
+         f"- 버전 v{VERSION} · 실행: {r['started_at']} · 모델 `{r['model']}` · 예산 ${r['budget_usd']} · "
          f"호출 상한 {r['max_calls']} · 백필 {r['backfill_days']}일", ""]
     if "run_crash" in r:
         L += ["## 실행 중단", "```", r["run_crash"][-3000:], "```", ""]
     run = r.get("run", {})
     if run:
         L += ["## 실행 요약",
-              f"- 상태 **{run['status']}** · 수집 {run['collected']} · 신규 {run['new_items']} · "
+              f"- 상태 **{run['status']}** · 수집 {run['collected']} · "
+              f"건너뛴 릴리스(이동 태그·프리릴리스) {run.get('skipped_releases', 0)} · 신규 {run['new_items']} · "
               f"분석 {run['analyzed']} · 분석 실패 {run['analysis_failed']} · "
               f"LLM 시도 {run['llm_attempts']} · 비용 ${run['cost_usd']}",
               *[f"- 경고: {w}" for w in run.get("warnings", [])], ""]
@@ -141,7 +154,8 @@ def render_md(r: dict, names: dict) -> str:
           f"- 근거가 원문에 없음 {v['evidence_missing']} · 마감일 불일치 {v['deadline_mismatch']} · "
           f"인젝션 의심 {v['injection_suspect']}",
           f"- 근거가 주장을 뒷받침하지 않음: {v['unsupported_claims'] or '없음'}",
-          f"- 알림 등급: {v['alerts']}",
+          f"- 알림 등급(사건 단위): {v['alerts']} · 중복 사건 {v['duplicate_events']}",
+          f"- **알림 보낼 문서 {v['notify_docs']}개** (그중 긴급 {v['urgent_docs']}개) ← Discord 메시지 수",
           f"- 항목 상태: {r['item_status']} · 원문 수집: {r['fetch_status']}", ""]
 
     L += ["## LLM 사용량", "| 상태 | 호출 | 입력 토큰 | 출력 토큰 | 비용($) |", "|---|---|---|---|---|"]
@@ -165,6 +179,19 @@ def render_md(r: dict, names: dict) -> str:
         for f in r["failed_items"]:
             L.append(f"| {f['source_id']} | {_short(f['title'], 40)} | {f['status']} | "
                      f"{f['retry_count']} | {_short(f['last_error'], 100)} |")
+
+    if r.get("fetch_problems"):
+        L += ["", "## 원문 수집 대기·실패 (시도 0 = 아직 크롤러에 안 들어감)",
+              "| 소스 | 제목 | 상태 | 시도 | 이유 |", "|---|---|---|---|---|"]
+        for f in r["fetch_problems"]:
+            L.append(f"| {f['source_id']} | {_short(f['title'], 40)} | {f['fetch_status']} | "
+                     f"{f['fetch_attempts']} | {_short(f['last_error'], 120)} |")
+
+    L += ["", "## 페이지 변경 항목 (최근 20개)", "| 소스 | 상태 | 생성 | 비교본 길이 |", "|---|---|---|---|"]
+    for c in r.get("page_changes", []):
+        L.append(f"| {c['source_id']} | {c['status']} | {c['created_at'][:16]} | {c['chars']} |")
+    if not r.get("page_changes"):
+        L.append("| (없음: 아직 바뀐 페이지가 없음) | | | |")
 
     L += ["", "## 기준 스냅샷 (페이지 감시)", "| 소스 | 스냅샷 수 | 본문 길이 |", "|---|---|---|"]
     for sn in r["snapshots"]:

@@ -44,3 +44,12 @@ def test_canonical_url_strips_tracking():
     a = canonical_url("https://Example.com/post/?utm_source=x&id=3#top")
     b = canonical_url("https://example.com/post?id=3")
     assert a == b
+
+
+def test_unknown_layer_is_lowered_not_rejected(taxonomy):
+    """v1.3.3: 모델이 목록 밖 레이어를 내도 문서를 버리지 않는다"""
+    from app.validation import build_validator, validate_facts
+    model = build_validator(taxonomy)
+    doc = validate_facts({"is_ai_related": True, "layer_primary": "security", "layer_secondary": "agents",
+                          "summary_ko": "요약", "changes": []}, model)
+    assert doc["layer_primary"] == "other" and doc["layer_secondary"] == "none"

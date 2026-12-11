@@ -71,3 +71,19 @@ def load_yaml(config_dir: Path, name: str) -> dict[str, Any]:
 def load_sources(config_dir: Path) -> list[dict[str, Any]]:
     sources = load_yaml(config_dir, "sources.yaml").get("sources", [])
     return [s for s in sources if s.get("enabled", True)]
+
+
+def channel_of(source: dict) -> str:
+    """v1.3: 점수 규칙용 출처 성격. 명시가 없으면 kind·tier 로 추정"""
+    if source.get("channel"):
+        return source["channel"]
+    kind, url = source.get("kind"), source.get("url", "")
+    if kind == "page_watch":
+        return "vendor_docs"
+    if kind == "hn" or source.get("tier") == "T3":
+        return "community"
+    if kind == "hf_papers":
+        return "research"
+    if "github.com" in url and url.endswith("releases.atom"):
+        return "oss_release"
+    return "vendor_blog"

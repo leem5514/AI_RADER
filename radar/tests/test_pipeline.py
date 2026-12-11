@@ -75,6 +75,18 @@ class FakeAnalyzer:
                 {**ch, "change_type": "deprecation", "deadline": "2027-03-01",
                  "evidence": "Model v2 will be retired on 2027-03-01."},
             ]
+        if "OSS" in item["title"]:
+            ch.update(change_type="api_change", evidence=item["title"])
+            if "BREAK" in item["title"]:
+                ch.update(breaking=True)
+        if "MINOR" in item["title"]:
+            doc["changes"] = []
+        if "PAPER" in item["title"]:
+            doc["changes"] = [{**ch, "change_type": "research", "evidence": item["title"]},
+                              {**ch, "change_type": "research", "evidence": item["title"]}]
+        if "BACKPORT" in item["title"]:
+            ch.update(change_type="api_change", breaking=True,
+                      evidence=next(l for l in content.splitlines() if "lazy isolate" in l))
         if "LIE" in item["title"]:
             # 근거는 원문에 있지만 주장을 뒷받침하지 않음 (리뷰 v1.1 3-1)
             ch.update(change_type="security", breaking=True, deadline="2027-03-01",
@@ -428,7 +440,8 @@ def test_evidence_present_but_not_supporting_is_review(env):
     ev = events(p, analyzed(p)[0]["id"])[0]
     c = json.loads(ev["checks_json"])
     assert c["evidence_ok"] and not c["claims_ok"] and c["deadline_ok"] is False
-    assert ev["alert"] == "review"
+    # v1.3: 뒷받침 안 되는 보안·breaking 주장은 점수에 안 씀 → 기타(2점), 알림 없음
+    assert ev["importance"] == 2 and ev["alert"] == "none"
 
 
 def test_retracted_deprecation_is_not_verified(env):
@@ -540,3 +553,149 @@ def test_superseded_events_are_resynced(env):
     pending = p.db.unsynced_events()
     old = [e for e in pending if e["item_id"] == hn_id]
     assert old and old[0]["state"] == "superseded" and old[0]["superseded_by"] != hn_id
+
+
+# ------------------------------------------------------------------ v1.3 (실제 실행 결과 반영)
+@pytest.fixture
+def oss_env(env, monkeypatch):
+    """vendor 소스를 GitHub 릴리스(oss_release)로 바꾼 환경"""
+    p, feeds, fetcher, analyzer = env
+    import app.pipeline as plmod
+    real = plmod.load_sources
+    monkeypatch.setattr(plmod, "load_sources", lambda d: [
+        {**s, "channel": "oss_release"} if s["id"] == "vendor" else s for s in real(d)])
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    return p, feeds, fetcher, analyzer
+
+
+def test_oss_feature_addition_does_not_alert(oss_env):
+    """실행 결과 1번: 라이브러리 릴리스의 일반 기능 추가가 일반 알림 31개를 만들던 문제"""
+    p, feeds, fetcher, analyzer = oss_env
+    feeds["vendor"] = [item("vendor", "OSS v1.2.0 add score_threshold option",
+                            "https://github.com/o/r/releases/tag/v1.2.0")]
+    p.run()
+    ev = events(p, analyzed(p)[0]["id"])[0]
+    assert ev["importance"] == 3 and ev["alert"] == "none"
+
+
+def test_oss_breaking_with_siren_marker_alerts(oss_env):
+    """실행 결과 4번: 🚨 표시 breaking 이 근거 부족으로 오판되던 문제"""
+    p, feeds, fetcher, analyzer = oss_env
+    title = "OSS BREAK v5.27.0 🚨 Raise when Flash Attention would silently drop a mask"
+    feeds["vendor"] = [item("vendor", title, "https://github.com/o/r/releases/tag/v5.27.0")]
+    p.run()
+    ev = events(p, analyzed(p)[0]["id"])[0]
+    assert json.loads(ev["checks_json"])["claims_ok"]
+    assert ev["importance"] == 4 and ev["alert"] == "normal"
+
+
+def test_moving_tags_and_prereleases_are_skipped(oss_env):
+    """실행 결과 2번: stable·beta·v2 이동 태그, rc·dev 프리릴리스"""
+    p, feeds, fetcher, analyzer = oss_env
+    feeds["vendor"] = [item("vendor", t, f"https://github.com/o/r/releases/tag/{i}")
+                       for i, t in enumerate(["stable", "beta", "v2", "v0.35.0rc2: fix",
+                                              "langchain==1.5.3.dev2", "n8n@3.6.0"])]
+    r = p.run()
+    assert r["skipped_releases"] == 5 and analyzer.calls == 1
+
+
+def test_backported_change_alerts_once(oss_env):
+    """실행 결과 2번: 같은 변경이 여러 버전 릴리스 노트에 반복"""
+    p, feeds, fetcher, analyzer = oss_env
+    def rel(ver, pr, sha):
+        line = (f"🚨 **core:** Turn on lazy isolate acquisition ([#{pr}](https://github.com/o/r/"
+                f"issues/{pr})) ([{sha}](https://github.com/o/r/commit/{sha}))")
+        return item("vendor", f"BACKPORT n8n@{ver}", f"https://github.com/o/r/releases/tag/{ver}",
+                    content=line)
+    feeds["vendor"] = [rel("3.6.0", 46301, "a1b2c3d"), rel("3.5.4", 46410, "9f8e7d6"),
+                       rel("2.50.8", 46411, "0c0ffee")]
+    p.run()
+    evs = p.db._all("SELECT state, alert FROM events")
+    assert sorted(e["state"] for e in evs) == ["active", "duplicate", "duplicate"]
+    assert sum(e["alert"] != "none" for e in evs) == 1
+
+
+def test_release_with_only_minor_fixes_is_minor(oss_env):
+    """실행 결과 3번: 사소한 수정뿐이면 사건을 억지로 만들지 않음"""
+    p, feeds, fetcher, analyzer = oss_env
+    feeds["vendor"] = [item("vendor", "MINOR v1.0.1 typo fixes",
+                            "https://github.com/o/r/releases/tag/v1.0.1")]
+    p.run()
+    it = p.db.items_by_status("minor")[0]
+    assert it["alert"] == "none" and events(p, it["id"]) == []
+
+
+def test_title_counts_as_evidence(env):
+    """실행 결과 6번: 제목을 근거로 쓴 경우 '원문에 없음'으로 오판"""
+    p, feeds, fetcher, analyzer = env
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", "Vendor agents update v3", "https://vendor.example/t",
+                            content="Body text without the title.")]
+    p.run()
+    ev = events(p, analyzed(p)[0]["id"])[0]
+    assert json.loads(ev["checks_json"])["evidence_ok"]
+
+
+# ------------------------------------------------------------------ v1.3.1
+def test_backport_with_different_prefix_is_still_duplicate(oss_env):
+    """실행 결과(v1.3): 앞부분 표기만 다른 백포트 문장이 완전 일치 비교를 빠져나감"""
+    p, feeds, fetcher, analyzer = oss_env
+    full = ("🚨 **core:** Turn on lazy isolate acquisition, native expression evaluation, and "
+            "the compile cache by default ([#46301](https://github.com/o/r/issues/46301))")
+    short = ("🚨 Turn on lazy isolate acquisition, native expression evaluation, and the "
+             "compile cache by default")
+    feeds["vendor"] = [
+        item("vendor", "BACKPORT n8n@3.5.4", "https://github.com/o/r/releases/tag/3.5.4",
+             content=full),
+        item("vendor", "BACKPORT n8n@2.50.8", "https://github.com/o/r/releases/tag/2.50.8",
+             content=short.replace("🚨 Turn", "🚨 Turn") + "\nlazy isolate"),
+    ]
+    p.run()
+    states = sorted(e["state"] for e in p.db._all("SELECT state FROM events"))
+    assert states == ["active", "duplicate"]
+
+
+def test_short_similar_sentences_are_not_merged(env):
+    from app.pipeline import Pipeline
+    p, *_ = env
+    assert p._similar_event({"source_id": "vendor", "id": "x"}, "add retries") is None
+
+
+def test_paper_yields_single_event(env, monkeypatch):
+    p, feeds, fetcher, analyzer = env
+    import app.pipeline as plmod
+    real = plmod.load_sources
+    monkeypatch.setattr(plmod, "load_sources", lambda d: [
+        {**s, "channel": "research", "tier": "T2"} if s["id"] == "vendor" else s
+        for s in real(d)])
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", "PAPER agents benchmark study", "https://vendor.example/p")]
+    p.run()
+    assert len(events(p, analyzed(p)[0]["id"])) == 1
+
+
+def test_fetch_failure_reason_is_recorded(env, monkeypatch):
+    p, feeds, fetcher, analyzer = env
+    import app.pipeline as plmod
+    real = plmod.load_sources
+    monkeypatch.setattr(plmod, "load_sources", lambda d: [
+        {**s, "fetch_full": True} if s["id"] == "vendor" else s for s in real(d)])
+    fetcher.pages[PRICING] = page("<p>x</p>")
+    feeds["vendor"] = [item("vendor", "Vendor agents post", "https://vendor.example/missing")]
+    p.run()
+    it = p.db.items_by_status("new")[0]
+    assert it["fetch_status"] == "pending" and it["fetch_attempts"] == 1
+    assert "fetch #1" in it["last_error"] and "404" in it["last_error"]
+
+
+def test_queue_puts_page_changes_and_t1_first(tmp_path):
+    """호출 상한에 걸려도 페이지 변경·공식 소스가 오래된 커뮤니티 글 뒤로 밀리지 않는다"""
+    db = DB(tmp_path / "q.db")
+    base = utcnow() - timedelta(days=2)
+    rows = [("old-hn", "article", "T3", 0), ("old-blog", "article", "T1", 1),
+            ("mid-gh", "article", "T2", 2), ("new-page", "change", "T1", 3)]
+    for iid, kind, tier, h in rows:
+        db.insert_item({"id": iid, "source_id": "s", "kind": kind, "url": f"https://x/{iid}",
+                        "title": iid, "tier": tier, "status": "pending_budget",
+                        "created_at": iso(base + timedelta(hours=h))})
+    assert [r["id"] for r in db.items_to_analyze()] == ["new-page", "old-blog", "mid-gh", "old-hn"]

@@ -7,6 +7,11 @@
 #   page_watch  : 페이지 스냅샷 → diff 로 변경 감지 (Deep 트랙)
 # track : wide | deep
 # tier  : T1(공식 = 사실 근거) | T2(연구) | T3(커뮤니티 = 화제성 신호)
+# channel (v1.3): 점수 규칙이 쓰는 출처 성격
+#   vendor_blog  : 벤더 공식 블로그·뉴스      vendor_docs : 벤더 가격·지원 종료·changelog 페이지
+#   oss_release  : 오픈소스 GitHub 릴리스     research    : 논문
+#   community    : 커뮤니티
+# oss_release 는 버전 번호(1.2.3)가 없는 이동 태그(stable, beta, v2)와 프리릴리스(rc, dev, beta)를 건너뛴다
 # render: static | dynamic (dynamic 이면 Playwright 로 렌더링)
 # fetch_full : RSS 본문이 짧은 경우 원문 페이지를 Scrapy 로 추가 수집
 # allowed_domains : 크롤러가 요청해도 되는 도메인 (없으면 url 의 호스트). 하위 도메인 포함.
@@ -14,7 +19,8 @@
 # selector   : 본문 CSS 셀렉터 (없으면 trafilatura 자동 추출)
 # ignore_patterns : diff 노이즈 제거용 정규식 (타임스탬프, 배너 등)
 #
-# verified: false 인 항목은 아직 URL·robots.txt·약관 확인 전.
+# verified: true = 2026-12-09 스모크 테스트에서 접속·robots.txt 확인 완료
+# verified: true 인 항목은 아직 URL·robots.txt·약관 확인 전.
 #   → `docker compose run --rm radar-api python -m app.tools.check_sources` 로 점검 후
 #     막혀 있거나 봇 차단이 걸린 곳은 enabled: false (우회하지 않음)
 
@@ -27,9 +33,10 @@ sources:
     allowed_domains: [openai.com]
     track: wide
     tier: T1
+    channel: vendor_blog
     fetch_full: true
     render: dynamic
-    verified: false
+    verified: true
 
   - id: google-ai-blog
     name: Google AI Blog
@@ -37,8 +44,9 @@ sources:
     url: https://blog.google/technology/ai/rss/
     track: wide
     tier: T1
+    channel: vendor_blog
     fetch_full: false
-    verified: false
+    verified: true
 
   - id: hf-blog
     name: Hugging Face Blog
@@ -46,8 +54,9 @@ sources:
     url: https://huggingface.co/blog/feed.xml
     track: wide
     tier: T1
+    channel: vendor_blog
     fetch_full: false
-    verified: false
+    verified: true
 
   # ---------------- Wide / T1: 주요 오픈소스 릴리스 ----------------
   - id: gh-transformers
@@ -56,7 +65,8 @@ sources:
     url: https://github.com/huggingface/transformers/releases.atom
     track: wide
     tier: T1
-    verified: false
+    channel: oss_release
+    verified: true
 
   - id: gh-vllm
     name: vllm-project/vllm releases
@@ -64,7 +74,8 @@ sources:
     url: https://github.com/vllm-project/vllm/releases.atom
     track: wide
     tier: T1
-    verified: false
+    channel: oss_release
+    verified: true
 
   - id: gh-ollama
     name: ollama/ollama releases
@@ -72,7 +83,8 @@ sources:
     url: https://github.com/ollama/ollama/releases.atom
     track: wide
     tier: T1
-    verified: false
+    channel: oss_release
+    verified: true
 
   - id: gh-langchain
     name: langchain-ai/langchain releases
@@ -80,7 +92,8 @@ sources:
     url: https://github.com/langchain-ai/langchain/releases.atom
     track: wide
     tier: T1
-    verified: false
+    channel: oss_release
+    verified: true
 
   - id: gh-n8n
     name: n8n-io/n8n releases
@@ -88,7 +101,8 @@ sources:
     url: https://github.com/n8n-io/n8n/releases.atom
     track: wide
     tier: T1
-    verified: false
+    channel: oss_release
+    verified: true
 
   # ---------------- Wide / T2: 연구 ----------------
   - id: hf-daily-papers
@@ -97,7 +111,8 @@ sources:
     url: https://huggingface.co/api/daily_papers
     track: wide
     tier: T2
-    verified: false
+    channel: research
+    verified: true
 
   # ---------------- Wide / T3: 커뮤니티 신호 ----------------
   - id: hackernews
@@ -106,17 +121,20 @@ sources:
     url: https://hn.algolia.com/api/v1/search_by_date
     track: wide
     tier: T3
+    channel: community
     lookback_hours: 48
-    verified: false
+    verified: true
 
   - id: geeknews
     name: GeekNews
     kind: rss
     url: https://news.hada.io/rss/news
+    allowed_domains: [news.hada.io, feeds.feedburner.com]   # 2026-12 피드가 feedburner 로 리다이렉트
     track: wide
     tier: T3
+    channel: community
     keyword_filter: true
-    verified: false
+    verified: true
 
   # ---------------- Deep / T1: 변경 감시 ----------------
   - id: anthropic-pricing
@@ -125,8 +143,9 @@ sources:
     url: https://platform.claude.com/docs/en/about-claude/pricing
     track: deep
     tier: T1
+    channel: vendor_docs
     render: dynamic
-    verified: false
+    verified: true
 
   - id: anthropic-deprecations
     name: Claude Model Deprecations
@@ -134,8 +153,9 @@ sources:
     url: https://platform.claude.com/docs/en/about-claude/model-deprecations
     track: deep
     tier: T1
+    channel: vendor_docs
     render: dynamic
-    verified: false
+    verified: true
 
   - id: openai-pricing
     name: OpenAI API Pricing
@@ -143,8 +163,9 @@ sources:
     url: https://developers.openai.com/api/docs/pricing
     track: deep
     tier: T1
+    channel: vendor_docs
     render: dynamic
-    verified: false
+    verified: true
 
   - id: openai-deprecations
     name: OpenAI API Deprecations
@@ -152,23 +173,28 @@ sources:
     url: https://developers.openai.com/api/docs/deprecations
     track: deep
     tier: T1
+    channel: vendor_docs
     render: dynamic
-    verified: false
+    verified: true
 
   - id: gemini-pricing
     name: Gemini API Pricing
     kind: page_watch
-    url: https://ai.google.dev/gemini-api/docs/pricing
+    url: https://aistudio.google.com/docs/pricing     # 2026-12 ai.google.dev 에서 이전
+    allowed_domains: [aistudio.google.com, ai.google.dev]
     track: deep
     tier: T1
-    render: static
-    verified: false
+    channel: vendor_docs
+    render: dynamic
+    verified: true
 
   - id: gemini-changelog
     name: Gemini API Changelog
     kind: page_watch
-    url: https://ai.google.dev/gemini-api/docs/changelog
+    url: https://aistudio.google.com/docs/changelog     # 2026-12 ai.google.dev 에서 이전
+    allowed_domains: [aistudio.google.com, ai.google.dev]
     track: deep
     tier: T1
-    render: static
-    verified: false
+    channel: vendor_docs
+    render: dynamic
+    verified: true

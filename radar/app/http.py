@@ -43,7 +43,8 @@ def safe_get(url: str, *, allowed_domains: list[str], user_agent: str,
                 raise FetchError(f"unsafe url: {e}") from e
             try:
                 with client.stream("GET", current, params=cur_params, headers=hdrs) as r:
-                    if r.is_redirect:
+                    # is_redirect 는 304(Not Modified) 등 3xx 전부 True → Location 있는 진짜 리다이렉트만 따라감
+                    if r.has_redirect_location:
                         current = urljoin(str(r.url), r.headers.get("location", ""))
                         cur_params = None
                         continue

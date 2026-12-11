@@ -52,7 +52,8 @@ def event_to_row(ev: dict[str, Any], source_names: dict[str, str],
     doc = json.loads(ev.get("analysis_json") or "{}")
     checks = json.loads(ev.get("checks_json") or "{}")
     secondary = doc.get("layer_secondary", "none")
-    superseded = ev.get("state") == "superseded"
+    state = ev.get("state", "active")
+    superseded = state != "active"
     return [
         ev["id"],
         (ev.get("item_created_at") or ev.get("created_at") or "")[:16].replace("T", " "),
@@ -71,7 +72,8 @@ def event_to_row(ev: dict[str, Any], source_names: dict[str, str],
         ev.get("applied_rules") or "",
         check_text(checks),
         ev.get("deadline", ""),
-        f"중복 → {ev.get('superseded_by')}" if superseded else "유효",
+        {"superseded": f"중복 → {ev.get('superseded_by')}",
+         "duplicate": f"중복 사건 → {ev.get('superseded_by')}"}.get(state, "유효"),
         ev.get("url", ""),
     ]
 
@@ -119,7 +121,7 @@ class SheetsSync:
             r = row_of.get(ev["id"])
             if r:
                 updates.append({"range": f"A{r}:{a1(r, len(MACHINE_COLS))}", "values": [row]})
-            elif ev.get("state") != "superseded":
+            elif ev.get("state", "active") == "active":
                 appends.append(row + ["", "", "신규"])
         if updates:
             ws.batch_update(updates, value_input_option="RAW")

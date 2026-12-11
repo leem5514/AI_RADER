@@ -112,7 +112,7 @@ def build_tool_schema(taxonomy: dict[str, Any]) -> dict[str, Any]:
                 "layer_secondary": {"type": "string", "enum": layers + ["none"]},
                 "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
                 "entities": {"type": "array", "items": {"type": "string"}},
-                "changes": {"type": "array", "items": change, "maxItems": 5},
+                "changes": {"type": "array", "items": change, "maxItems": 3},
             },
             "required": ["is_ai_related", "summary_ko", "layer_primary", "layer_secondary",
                          "tags", "entities", "changes"],

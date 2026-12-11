@@ -10,39 +10,50 @@
 #
 # 사용 가능한 필드
 #   LLM 추출: change_type, breaking, price_direction, layer_primary
-#   코드 계산: official(tier == T1), tier, has_deadline, coverage(같은 사건을 다룬 출처 수), hn_points
+#   코드 계산: official(tier == T1), tier, channel, has_deadline, coverage(같은 사건을 다룬 출처 수), hn_points
 
 importance_rules:          # 점수 높은 규칙부터 검사, 처음 맞는 규칙 채택
+  # v1.3: channel 을 본다. 라이브러리 릴리스 노트의 일반 기능 추가는 알림감이 아님 (3점)
   - id: R5_official_critical
     score: 5
-    desc: 공식 출처의 breaking 변경 / 마감일 있는 지원 종료 / 가격 인상 / 보안
+    desc: 공식 출처의 마감일 있는 지원 종료 / 가격 인상 / 자사 제품 보안 패치 / 벤더 플랫폼 breaking
     when:
       official: true
       any:
-        - {breaking: true}
+        - {breaking: true, channel: [vendor_blog, vendor_docs]}
         - {change_type: deprecation, has_deadline: true}
         - {change_type: pricing, price_direction: up}
         - {change_type: security}
 
-  - id: R4_official_major
+  - id: R4_vendor_major
     score: 4
-    desc: 공식 출처의 신모델 / API 변경 / 가격 인하 / 마감일 없는 지원 종료
+    desc: 벤더 공식 블로그·문서의 신모델 / API 변경 / 가격 인하 / 마감일 없는 지원 종료
     when:
       official: true
+      channel: [vendor_blog, vendor_docs]
       any:
         - {change_type: [new_model, api_change]}
         - {change_type: pricing, price_direction: [down, none]}
         - {change_type: deprecation}
 
+  - id: R4_oss_breaking
+    score: 4
+    desc: 오픈소스 릴리스의 breaking 변경 또는 지원 종료 (코드를 고쳐야 함)
+    when:
+      channel: oss_release
+      any:
+        - {breaking: true}
+        - {change_type: deprecation}
+
   - id: R3_release
     score: 3
-    desc: 릴리스, 또는 비공식 출처가 전한 주요 변경
+    desc: 일반 릴리스·기능 추가, 또는 비공식 출처가 전한 주요 변경
     when:
       change_type: [release, new_model, api_change, pricing, deprecation, security]
 
   - id: R2_research_news
     score: 2
-    desc: 연구, 정책 뉴스, 기타
+    desc: 연구, 정책 뉴스, 기타 (다른 회사 취약점 연구 같은 보안 뉴스 포함)
     when:
       change_type: [research, policy, other]
 
